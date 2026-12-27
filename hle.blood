@@ -295,7 +295,7 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> {
         0xfc114573 => e.sdk_version // sceKernelGetCompiledSdkVersion
         0x13a5abef | 0x84f370bc | 0x982de0de => { // sceKernelPrintf, Kprintf, sceKernelDebugPrintf
             let s = e.format(a0, 1)
-            e.out.push_str(s)
+            e.print(s)
             0
         }
         0x3e0271d3 | 0xa14f40b2 | 0x23c31ffe | 0xfa97a599 => { // sceKernelVolatileMemLock, sceKernelVolatileMemTryLock, scePowerVolatileMemLock, scePowerVolatileMemTryLock

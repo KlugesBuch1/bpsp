@@ -229,7 +229,7 @@ pub fn Emu.io_read(mut e: Emu, fd: u32, at: u32, n: u32) -> u32 {
 pub fn Emu.io_write(mut e: Emu, fd: u32, at: u32, n: u32) -> u32 {
     if n.to_i32() < 0 { return E_INVAL }
     if fd <= 2 {
-        if fd != 0 { e.out.push_bytes(e.mem.bytes(at, n)) }
+        if fd != 0 { e.print(e.mem.bytes(at, n).to_vec()) }
         return n
     }
     let .Some(h) = e.io.handle(fd) else { return E_BADF }
@@ -333,6 +333,10 @@ pub fn Emu.io_wait_async(mut e: Emu, fd: u32, at: u32) -> u32 {
     0
 }
 
+/// Text for the console. A program that prints more than `MAX_OUT` in a frame loses the rest.
+pub fn Emu.print(mut e: Emu, text: [u8]) { if e.out.len() + text.len() <= MAX_OUT { e.out.push_bytes(text) } }
+const MAX_OUT: u64 = 16777216
+
 @overflow(wrap)
 pub fn Emu.io_devctl(mut e: Emu) -> u32 {
     let dev = e.mem.cstr(e.a(0), 64)
@@ -340,7 +344,7 @@ pub fn Emu.io_devctl(mut e: Emu) -> u32 {
     if dev == "emulator:" || dev == "kemulator:" {
         match cmd {
             1 => if output != 0 { e.mem.w32(output, 0) }
-            2 => e.out.push_bytes(e.mem.bytes(input, len))
+            2 => e.print(e.mem.bytes(input, len).to_vec())
             _ => {}
         }
         return 0
