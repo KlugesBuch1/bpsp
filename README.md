@@ -30,16 +30,35 @@ bpsp EBOOT.PBP --frames 600 --screenshot out.ppm
 
 It prints what the program prints. `--buttons 4000` holds buttons down and `--root folder` gives the program the files in a folder.
 
+## How fast it is
+
+How long bpsp takes for what a PSP does in a sixtieth of a second (16.7 ms), and how many times faster than a PSP that is:
+
+| Program | What it draws | bpsp | Against a PSP | |
+|---|---|--:|--:|:--|
+| Cube | one textured cube | 0.9 ms | **18.7x** | `███████████████████` |
+| Suicide Barbie | a full demo | 1.8 ms | **9.3x** | `█████████` |
+| Lights | a model under four lights | 5.2 ms | **3.2x** | `███` |
+| Blit | full-screen pictures, over and over | 5.8 ms | **2.9x** | `███` |
+| Speed | full-screen pictures, to time the memory | 6.4 ms | **2.6x** | `███` |
+| Morphskin | a model that bends and changes shape | 8.4 ms | **2.0x** | `██` |
+| Splinesurface | a finely divided curved surface | 16.8 ms | **1.0x** | `█` |
+
+The processor alone runs a short loop **28x** as fast as a PSP at 222 MHz.
+
+Processor time on one core of a 2.3 GHz Xeon server, without a window. How long the PSP's graphics chip takes is an estimate. Suicide Barbie is a demo, the others are samples of the PSPSDK.
+
 ## How close it is
 
 [pspautotests](https://github.com/hrydgard/pspautotests) are small programs with what they printed on a real PSP. `tests/hardware.py` runs those for the parts bpsp has and counts the ones that print the same to the letter:
 
-| | the same | programs |
-|---|---|---|
-| Processor & vector unit | 28 | 56 |
-| Threads & waiting | 83 | 165 |
-| Graphics | 45 | 116 |
-| Everything else | 14 | 73 |
+| Part | Same as a PSP | | |
+|---|--:|--:|:--|
+| Processor & vector unit | 28 of 56 | 50% | `██████████░░░░░░░░░░` |
+| Threads & waiting | 83 of 165 | 50% | `██████████░░░░░░░░░░` |
+| Graphics | 45 of 116 | 39% | `████████░░░░░░░░░░░░` |
+| Everything else | 14 of 73 | 19% | `████░░░░░░░░░░░░░░░░` |
+| **Together** | 170 of 410 | 41% | `████████░░░░░░░░░░░░` |
 
 Many of the others differ in a few lines, often about timing or errors no program makes. The graphics samples of the [PSPSDK](https://github.com/pspdev/pspsdk) look right to the eye, except `font`, which needs Sony's fonts. So do the demo [Suicide Barbie](https://github.com/theblacklotus/suicide-barbie) and [Apollo Save Tool](https://github.com/bucanero/apollo-psp).
 
