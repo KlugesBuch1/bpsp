@@ -4,6 +4,8 @@ Plays PSP homebrew on Windows. Written in [Blood](https://blood-lang.org).
 
 It emulates the PSP's processor, vector unit and graphics chip and answers the calls programs make to Sony's firmware itself, so it needs no firmware files. No code comes from other emulators.
 
+Programs are translated to x86-64 machine code as they run, and pixels are drawn eight at a time.
+
 Early work: homebrew and demos run, games from a store or a disc don't.
 
 ## Use
@@ -48,7 +50,7 @@ Many of the others differ in a few lines, often about timing or errors no progra
 - The graphics chip is drawn on one processor core. Very full scenes run below full speed.
 - Files are kept in memory while a program runs, at most 512 MB per folder.
 - The PSP's clock shows UTC.
-- The processor needs AVX2.
+- The processor must be x86-64 with AVX2.
 
 ## Build
 
