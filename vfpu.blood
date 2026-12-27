@@ -1,0 +1,712 @@
+/// The vector unit: 128 floats seen as eight 4x4 matrices, whose rows, columns and submatrices
+/// are all addressable, plus prefixes that swizzle, negate, saturate or mask the next operation.
+namespace bpsp
+
+priv const F1: u32 = 0x3f800000
+priv const QNAN: u32 = 0x7f800001
+
+/// Register number of element `i` in the `n`-element vector `reg`.
+@inline
+@overflow(wrap)
+priv fn vidx(reg: u32, i: u32, n: u32) -> u64 {
+    let start = match n {
+        1 => (reg >> 5) & 3
+        3 => (reg >> 6) & 1
+        _ => (reg >> 5) & 2
+    }
+    let mtx = reg & 0x1c
+    let line = reg & 3
+    let e = (start + i) & 3
+    (if n > 1 && reg & 0x20 != 0 { mtx + e + line * 32 } else { mtx + line + e * 32 }).to_u64()
+}
+
+/// Register number of column `col`, row `row` of the `n`x`n` matrix `reg`.
+@inline
+@overflow(wrap)
+priv fn midx(reg: u32, col: u32, row: u32, n: u32) -> u64 {
+    let start = if n == 3 { (reg >> 6) & 1 } else { (reg >> 5) & 2 }
+    let mtx = reg & 0x1c
+    let c = (reg + col) & 3
+    let r = (start + row) & 3
+    (if reg & 0x20 != 0 { mtx + r + c * 32 } else { mtx + c + r * 32 }).to_u64()
+}
+
+priv fn get(c: Cpu, reg: u32, n: u32) -> [u32; 4] {
+    let o: [u32; 4] = [0; 4]
+    for i in 0u32..n { o[i.to_u64()] = c.v[vidx(reg, i, n)] }
+    o
+}
+
+@overflow(wrap)
+priv fn prefixed(v: [u32; 4], pfx: u32) -> [u32; 4] {
+    if pfx == 0xe4 { return v }
+    let o: [u32; 4] = [0; 4]
+    for i in 0u32..4 {
+        let sel = (pfx >> (i * 2)) & 3
+        let abs = (pfx >> (8 + i)) & 1
+        let x = if (pfx >> (12 + i)) & 1 == 1 {
+            match sel + abs * 4 {
+                0 => 0u32
+                1 => F1
+                2 => 0x40000000
+                3 => 0x3f000000
+                4 => 0x40400000
+                5 => 0x3eaaaaab
+                6 => 0x3e800000
+                _ => 0x3e2aaaab
+            }
+        } else if abs == 1 { v[sel.to_u64()] & 0x7fffffff } else { v[sel.to_u64()] }
+        o[i.to_u64()] = x ^ (((pfx >> (16 + i)) & 1) << 31)
+    }
+    o
+}
+
+@inline
+priv fn src(c: Cpu, reg: u32, n: u32) -> [u32; 4] { prefixed(get(c, reg, n), c.vc[0]) }
+@inline
+priv fn tgt(c: Cpu, reg: u32, n: u32) -> [u32; 4] { prefixed(get(c, reg, n), c.vc[1]) }
+
+@overflow(wrap)
+priv fn put(mut c: Cpu, reg: u32, n: u32, v: [u32; 4]) {
+    let d = c.vc[2]
+    for i in 0u32..n {
+        if (d >> (8 + i)) & 1 == 1 { continue }
+        let x = v[i.to_u64()]
+        let y = match (d >> (i * 2)) & 3 {
+            1 => clampf(x, 0.0)
+            3 => clampf(x, -1.0)
+            _ => x
+        }
+        c.v[vidx(reg, i, n)] = y
+    }
+}
+
+/// `x` limited to `[lo, 1]`; NaN stays NaN.
+priv fn clampf(x: u32, lo: f32) -> u32 {
+    let f = fb(x)
+    if f == 0.0 { 0 } else if f <= lo { lo.to_bits() } else if f > 1.0 { F1 } else { x }
+}
+
+/// An operand's value: the unit reads subnormal numbers as zero.
+@inline
+priv fn fb(x: u32) -> f32 { std.f32.from_bits(if x & 0x7f800000 == 0 { x & 0x80000000 } else { x }) }
+/// A result's bits: subnormals become zero, NaNs the unit's own.
+@inline
+priv fn bf(x: f32) -> u32 {
+    let b = x.to_bits()
+    if x.is_nan() { QNAN } else if b & 0x7f800000 == 0 { b & 0x80000000 } else { b }
+}
+/// The bits of a function's result `x`: the unit works them out to 22 bits, and a NaN has the sign of `arg`.
+@inline
+priv fn approx(x: f32, arg: u32) -> u32 { if x.is_nan() { QNAN | (arg & 0x80000000) } else { bf(x) & 0xfffffffc } }
+/// The bits of a product or quotient `x` of `a` and `b`, whose NaNs carry the sign of both.
+@inline
+priv fn bs(x: f32, a: u32, b: u32) -> u32 { if x.is_nan() { QNAN | ((a ^ b) & 0x80000000) } else { bf(x) } }
+
+/// Control registers only keep the bits they use.
+priv fn set_control(mut c: Cpu, i: u64, v: u32) {
+    c.vc[i] = v & match i {
+        0 | 1 => 0xfffff
+        2 => 0xfff
+        3 => 0x3f
+        _ => 0xffffffff
+    }
+}
+
+@overflow(wrap)
+pub fn cop2(mut c: Cpu, op: u32, at: u32) {
+    let rt = ((op >> 16) & 31).to_u64()
+    let reg = op & 0xff
+    match (op >> 21) & 31 {
+        3 => if rt != 0 {
+            c.r[rt] = if reg < 128 { c.v[reg.to_u64()] } else if reg < 144 { c.vc[(reg - 128).to_u64()] } else { 0 }
+        }
+        7 => {
+            let x = c.r[rt]
+            if reg < 128 { c.v[reg.to_u64()] = x } else if reg < 144 { set_control(mut c, (reg - 128).to_u64(), x) }
+        }
+        8 => {
+            let hit = (c.vc[3] >> ((op >> 18) & 7)) & 1 == (op >> 16) & 1
+            if hit {
+                c.npc = at + 4 + (op.to_i16().to_i32().to_u32() << 2)
+            } else if (op >> 17) & 1 == 1 {
+                c.jump(at + 8)
+            }
+        }
+        _ => c.stop = .Fault { pc: at, op }
+    }
+}
+
+/// Sine of `x` quarter turns, exact where the hardware is.
+priv fn vsin(x: f32) -> f32 {
+    let q = x.to_f64() % 4.0
+    let r = if q > 1.0 && q <= 3.0 { -(q - 2.0) } else if q > 3.0 { q - 4.0 }
+        else if q < -1.0 && q >= -3.0 { -2.0 - q } else if q < -3.0 { q + 4.0 } else { q }
+    (r * 1.5707963267948966).sin().to_f32()
+}
+priv fn vcos(x: f32) -> f32 {
+    let q = x.to_f64().abs() % 4.0
+    vsin((-(q - 1.0)).to_f32())
+}
+
+pub fn half_to_f32(h: u32) -> f32 {
+    let sign = (h & 0x8000) << 16
+    let e = (h >> 10) & 31
+    let m = h & 0x3ff
+    if e == 31 { return fb(sign | 0x7f800000 | m) }
+    if e == 0 { return fb(sign) }
+    fb(sign | ((e + 112) << 23) | (m << 13))
+}
+
+@overflow(wrap)
+priv fn f32_to_half(x: u32) -> u32 {
+    let sign = (x >> 16) & 0x8000
+    let e = ((x >> 23) & 0xff).to_i32()
+    let m = x & 0x7fffff
+    if e == 255 { return sign | 0x7c00 | (if m != 0 { (m & 0x3ff) | 1 } else { 0 }) }
+    let h = e - 112
+    if h >= 31 { return sign | 0x7c00 }
+    if h <= 0 {
+        if h < -10 { return sign }
+        return sign | ((m | 0x800000) >> (14 - h).to_u32())
+    }
+    sign | (h.to_u32() << 10) | (m >> 13)
+}
+
+@overflow(wrap)
+priv fn next_random(mut c: Cpu) -> u32 {
+    let x = c.vc[8] ^ 0x2545f491
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    c.vc[8] = x ^ 0x2545f491
+    x
+}
+
+priv const CST: [u32; 20] = [
+    0x00000000, 0x7f7fffff, 0x3fb504f3, 0x3f3504f3, 0x3f906ebb, 0x3f22f983, 0x3ea2f983,
+    0x3f490fdb, 0x3fc90fdb, 0x40490fdb, 0x402df854, 0x3fb8aa3b, 0x3ede5bd9, 0x3f317218,
+    0x40135d8e, 0x40c90fdb, 0x3f060a92, 0x3e9a209b, 0x40549a78, 0x3f5db3d7,
+]
+
+@overflow(wrap)
+@inline(never)
+pub fn vfpu(mut c: Cpu, mut m: Mem, op: u32, at: u32) {
+    let n = ((op >> 7) & 1) + ((op >> 14) & 2) + 1
+    let vd = op & 0x7f
+    let vs = (op >> 8) & 0x7f
+    let vt = (op >> 16) & 0x7f
+    let sub = (op >> 23) & 7
+    match op >> 26 {
+        0x32 | 0x3a | 0x35 | 0x3d | 0x36 | 0x3e => {
+            memory(mut c, mut m, op)
+            return
+        }
+        0x37 => {
+            match sub >> 1 {
+                0 => { c.vc[0] = op & 0xfffff; return }
+                1 => { c.vc[1] = op & 0xfffff; return }
+                2 => { c.vc[2] = op & 0xfff; return }
+                _ => {
+                    let x = if sub == 6 { op.to_i16().to_f32() } else { half_to_f32(op & 0xffff) }
+                    put(mut c, vt, 1, [x.to_bits(), 0, 0, 0])
+                }
+            }
+        }
+        0x18 => {
+            let s = src(c, vs, n)
+            let t = tgt(c, vt, n)
+            let o: [u32; 4] = [0; 4]
+            for i in 0u64..4 {
+                o[i] = match sub {
+                    0 => bf(fb(s[i]) + fb(t[i]))
+                    1 => bf(fb(s[i]) - fb(t[i]))
+                    2 => { // vsbn: replace the exponent
+                        if s[i] & 0x7f800000 == 0 { s[i] } else { (s[i] & 0x807fffff) | (((t[i] + 127) & 0xff) << 23) }
+                    }
+                    _ => bs(fb(s[i]) / fb(t[i]), s[i], t[i])
+                }
+            }
+            put(mut c, vd, n, o)
+        }
+        0x19 => products(mut c, op, at, n, sub)
+        0x1b => compare(mut c, op, n, sub)
+        0x34 => unary(mut c, op, at, n)
+        0x3c => matrices(mut c, op, at, n, sub)
+        0x3f => {} // vnop, vsync, vflush
+        _ => c.stop = .Fault { pc: at, op }
+    }
+    c.vc[0] = 0xe4
+    c.vc[1] = 0xe4
+    c.vc[2] = 0
+}
+
+@overflow(wrap)
+priv fn memory(mut c: Cpu, mut m: Mem, op: u32) {
+    let a = c.g(op >> 21) + (op & 0xfffc).to_i16().to_i32().to_u32()
+    let one = ((op >> 16) & 31) | ((op & 3) << 5)
+    let four = ((op >> 16) & 31) | ((op & 1) << 5)
+    let word = (a >> 2) & 3
+    match op >> 26 {
+        0x32 => c.v[one.to_u64()] = m.r32(a)
+        0x3a => m.w32(a, c.v[one.to_u64()])
+        0x36 => for i in 0u32..4 { c.v[vidx(four, i, 4)] = m.r32((a & 0xfffffff0) + i * 4) }
+        0x3e => for i in 0u32..4 { m.w32((a & 0xfffffff0) + i * 4, c.v[vidx(four, i, 4)]) }
+        0x35 => if op & 2 == 0 {
+            for i in 0u32..word + 1 { c.v[vidx(four, 3 - i, 4)] = m.r32(a - i * 4) }
+        } else {
+            for i in 0u32..4 - word { c.v[vidx(four, i, 4)] = m.r32(a + i * 4) }
+        }
+        _ => if op & 2 == 0 {
+            for i in 0u32..word + 1 { m.w32(a - i * 4, c.v[vidx(four, 3 - i, 4)]) }
+        } else {
+            for i in 0u32..4 - word { m.w32(a + i * 4, c.v[vidx(four, i, 4)]) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn products(mut c: Cpu, op: u32, at: u32, n: u32, sub: u32) {
+    let vd = op & 0x7f
+    let s = src(c, (op >> 8) & 0x7f, n)
+    let vt = (op >> 16) & 0x7f
+    let o: [u32; 4] = [0; 4]
+    match sub {
+        0 => {
+            let t = tgt(c, vt, n)
+            for i in 0u64..4 { o[i] = bs(fb(s[i]) * fb(t[i]), s[i], t[i]) }
+            put(mut c, vd, n, o)
+        }
+        1 | 4 => {
+            let t = tgt(c, vt, n)
+            let sum: f32 = 0.0
+            // Lanes past `n` are zero unless a prefix puts a constant there.
+            for i in 0u64..4 {
+                let x = if sub == 4 && i + 1 == n.to_u64() { 1.0 } else { fb(s[i]) }
+                sum += x * fb(t[i])
+            }
+            o[0] = bf(sum)
+            put(mut c, vd, 1, o)
+        }
+        2 => {
+            let k = tgt(c, vt, 1)[0]
+            for i in 0u64..4 { o[i] = bs(fb(s[i]) * fb(k), s[i], k) }
+            put(mut c, vd, n, o)
+        }
+        5 => {
+            let t = tgt(c, vt, n)
+            o[0] = bf(fb(s[1]) * fb(t[2]))
+            o[1] = bf(fb(s[2]) * fb(t[0]))
+            o[2] = bf(fb(s[0]) * fb(t[1]))
+            put(mut c, vd, n, o)
+        }
+        6 => {
+            let t = tgt(c, vt, n)
+            o[0] = bf(fb(s[0]) * fb(t[1]) - fb(s[1]) * fb(t[0]))
+            put(mut c, vd, 1, o)
+        }
+        _ => c.stop = .Fault { pc: at, op }
+    }
+}
+
+/// Orders floats by bits, as `vmin` and `vmax` do: NaNs lie beyond the infinities.
+priv fn order_key(x: u32) -> i32 {
+    let v = x.to_i32()
+    if x & 0x7f800000 == 0 { return 0 }
+    if v < 0 { (0x80000000u32).wrapping_sub(x).to_i32() } else { v }
+}
+
+@overflow(wrap)
+priv fn compare(mut c: Cpu, op: u32, n: u32, sub: u32) {
+    let s = src(c, (op >> 8) & 0x7f, n)
+    let t = tgt(c, (op >> 16) & 0x7f, n)
+    if sub == 0 {
+        let cc = c.vc[3]
+        let any = 0u32
+        let all = 1u32
+        for i in 0..n {
+            let a = fb(s[i.to_u64()])
+            let b = fb(t[i.to_u64()])
+            let special = a.is_nan() || a.is_infinite()
+            let hit = match op & 15 {
+                0 => false
+                1 => a == b
+                2 => a < b
+                3 => a <= b
+                4 => true
+                5 => a != b
+                6 => a >= b
+                7 => a > b
+                8 => a == 0.0
+                9 => a.is_nan()
+                10 => a.is_infinite()
+                11 => special
+                12 => a != 0.0
+                13 => !a.is_nan()
+                14 => !a.is_infinite()
+                _ => !special
+            }
+            let bit = if hit { 1u32 } else { 0 }
+            cc = (cc & ~(1 << i)) | (bit << i)
+            any = any | bit
+            all = all & bit
+        }
+        c.vc[3] = (cc & ~0x30) | (any << 4) | (all << 5)
+        return
+    }
+    let o: [u32; 4] = [0; 4]
+    for i in 0u64..4 {
+        let a = fb(s[i])
+        let b = fb(t[i])
+        o[i] = match sub {
+            2 => if order_key(s[i]) < order_key(t[i]) { s[i] } else { t[i] }
+            3 => if order_key(s[i]) > order_key(t[i]) { s[i] } else { t[i] }
+            5 => { // vscmp
+                let d = a - b
+                if d > 0.0 { F1 } else if d < 0.0 { 0xbf800000 } else { 0 }
+            }
+            6 => if a >= b { F1 } else { 0 }
+            _ => if a < b { F1 } else { 0 }
+        }
+    }
+    put(mut c, op & 0x7f, n, o)
+}
+
+@overflow(wrap)
+priv fn unary(mut c: Cpu, op: u32, at: u32, n: u32) {
+    let vd = op & 0x7f
+    let vs = (op >> 8) & 0x7f
+    let imm = (op >> 16) & 31
+    let o: [u32; 4] = [0; 4]
+    match (op >> 21) & 31 {
+        0 => {
+            let s = src(c, vs, n)
+            for i in 0u64..4 {
+                let x = fb(s[i])
+                o[i] = match imm {
+                    0 => s[i]
+                    1 => s[i] & 0x7fffffff
+                    2 => s[i] ^ 0x80000000
+                    3 => if i.to_u32() == vd & (if n == 2 { 1 } else { 3 }) { F1 } else { 0 }
+                    4 => clampf(s[i], 0.0)
+                    5 => clampf(s[i], -1.0)
+                    6 => 0
+                    7 => F1
+                    16 => approx(1.0 / x, s[i])
+                    17 => approx(1.0 / x.sqrt(), s[i])
+                    18 => approx(vsin(x), s[i])
+                    19 => approx(vcos(x), 0)
+                    20 => approx(x.to_f64().exp2().to_f32(), 0)
+                    21 => bf(x.to_f64().log2().to_f32())
+                    22 => approx(x.sqrt(), 0)
+                    23 => approx((x.to_f64().asin() / 1.5707963267948966).to_f32(), s[i])
+                    24 => approx(-1.0 / x, ~s[i])
+                    26 => approx(-vsin(x), ~s[i])
+                    28 => approx((-x.to_f64()).exp2().to_f32(), 0)
+                    _ => {
+                        c.stop = .Fault { pc: at, op }
+                        0
+                    }
+                }
+            }
+            put(mut c, vd, n, o)
+        }
+        1 => convert(mut c, op, at, n, imm)
+        2 => combine(mut c, op, at, n, imm)
+        3 => {
+            let k = if imm < 20 { CST[imm.to_u64()] } else { 0 }
+            put(mut c, vd, n, [k; 4])
+        }
+        16 | 17 | 18 | 19 => {
+            let s = src(c, vs, n)
+            let k = (1u64 << imm).to_f64()
+            let mode = (op >> 21) & 3
+            for i in 0u64..4 {
+                let x = fb(s[i])
+                if x.is_nan() {
+                    o[i] = 0x7fffffff
+                } else {
+                    let y = x.to_f64() * k
+                    let r = match mode {
+                        0 => y.round_ties_even()
+                        1 => y.trunc()
+                        2 => y.ceil()
+                        _ => y.floor()
+                    }
+                    o[i] = r.to_i32().to_u32()
+                }
+            }
+            put(mut c, vd, n, o)
+        }
+        20 => {
+            let s = src(c, vs, n)
+            let k = (1u64 << imm).to_f32()
+            for i in 0u64..4 { o[i] = (s[i].to_i32().to_f32() / k).to_bits() }
+            put(mut c, vd, n, o)
+        }
+        21 => { // vcmovt, vcmovf
+            let s = src(c, vs, n)
+            let d = get(c, vd, n)
+            let which = imm & 7
+            for i in 0u32..4 {
+                let bit = if which == 6 { i } else { which }
+                let hit = which < 7 && (c.vc[3] >> bit) & 1 == ((op >> 19) & 1) ^ 1
+                o[i.to_u64()] = if hit { s[i.to_u64()] } else { d[i.to_u64()] }
+            }
+            put(mut c, vd, n, o)
+        }
+        _ => if (op >> 24) & 3 == 3 { // vwbn: wrap to an exponent
+            let s = src(c, vs, n)
+            let e = (op >> 16) & 0xff
+            for i in 0u64..4 {
+                let exp = (s[i] >> 23) & 0xff
+                let man = (s[i] & 0x7fffff) | 0x800000
+                o[i] = if exp == 0 || exp == 0xff { s[i] }
+                    else if e >= exp { let sh = std.num.min(e - exp, 31); (s[i] & 0x80000000) | (e << 23) | ((man >> sh) & 0x7fffff) }
+                    else { let sh = std.num.min(exp - e, 31); (s[i] & 0x80000000) | (e << 23) | ((man << sh) & 0x7fffff) }
+            }
+            put(mut c, vd, n, o)
+        } else {
+            c.stop = .Fault { pc: at, op }
+        }
+    }
+}
+
+/// Packing and unpacking between floats, halves, integers and bytes, and the random numbers.
+@overflow(wrap)
+priv fn convert(mut c: Cpu, op: u32, at: u32, n: u32, kind: u32) {
+    let vd = op & 0x7f
+    let vs = (op >> 8) & 0x7f
+    let o: [u32; 4] = [0; 4]
+    match kind {
+        0 => c.vc[8] = src(c, vs, 1)[0]
+        1 | 2 | 3 => {
+            for i in 0..n.to_u64() {
+                let r = next_random(mut c)
+                o[i] = match kind {
+                    1 => r
+                    2 => F1 | (r & 0x7fffff)
+                    _ => 0x40000000 | (r & 0x7fffff)
+                }
+            }
+            put(mut c, vd, n, o)
+        }
+        18 => { // vf2h
+            let s = src(c, vs, n)
+            o[0] = f32_to_half(s[0]) | (f32_to_half(s[1]) << 16)
+            o[1] = f32_to_half(s[2]) | (f32_to_half(s[3]) << 16)
+            put(mut c, vd, if n > 2 { 2 } else { 1 }, o)
+        }
+        19 => { // vh2f
+            let s = src(c, vs, n)
+            o[0] = half_to_f32(s[0] & 0xffff).to_bits()
+            o[1] = half_to_f32(s[0] >> 16).to_bits()
+            o[2] = half_to_f32(s[1] & 0xffff).to_bits()
+            o[3] = half_to_f32(s[1] >> 16).to_bits()
+            put(mut c, vd, if n > 1 { 4 } else { 2 }, o)
+        }
+        22 => { // vsbz
+            let s = src(c, vs, n)
+            for i in 0u64..4 { o[i] = if s[i] & 0x7fffffff == 0 { s[i] } else { (s[i] & 0x807fffff) | F1 } }
+            put(mut c, vd, n, o)
+        }
+        23 => { // vlgb
+            let s = src(c, vs, n)
+            for i in 0u64..4 {
+                let e = (s[i] >> 23) & 0xff
+                o[i] = if e == 255 { s[i] } else if e == 0 { 0xff800000 } else { (e.to_i32() - 127).to_f32().to_bits() }
+            }
+            put(mut c, vd, n, o)
+        }
+        24 | 25 => {
+            let s = src(c, vs, 1)[0]
+            for i in 0u32..4 {
+                let b = (s >> (i * 8)) & 0xff
+                o[i.to_u64()] = if kind == 24 { (b * 0x01010101) >> 1 } else { b << 24 }
+            }
+            put(mut c, vd, 4, o)
+        }
+        26 | 27 => {
+            let s = src(c, vs, n)
+            let sh = if kind == 26 { 15u32 } else { 16 }
+            o[0] = (s[0] & 0xffff) << sh
+            o[1] = (s[0] >> 16) << sh
+            o[2] = (s[1] & 0xffff) << sh
+            o[3] = (s[1] >> 16) << sh
+            put(mut c, vd, if n > 1 { 4 } else { 2 }, o)
+        }
+        28 | 29 => {
+            let s = src(c, vs, 4)
+            for i in 0u32..4 {
+                let x = s[i.to_u64()]
+                let b = if kind == 29 { x >> 24 } else if x.to_i32() < 0 { 0 } else { x >> 23 }
+                o[0] = o[0] | (b << (i * 8))
+            }
+            put(mut c, vd, 1, o)
+        }
+        30 | 31 => {
+            let s = src(c, vs, n)
+            for i in 0u32..4 {
+                let x = s[i.to_u64()]
+                let h = if kind == 31 { x >> 16 } else if x.to_i32() < 0 { 0 } else { x >> 15 }
+                o[(i / 2).to_u64()] = o[(i / 2).to_u64()] | (h << ((i & 1) * 16))
+            }
+            put(mut c, vd, if n > 2 { 2 } else { 1 }, o)
+        }
+        _ => c.stop = .Fault { pc: at, op }
+    }
+}
+
+@overflow(wrap)
+priv fn combine(mut c: Cpu, op: u32, at: u32, n: u32, kind: u32) {
+    let vd = op & 0x7f
+    let vs = (op >> 8) & 0x7f
+    if kind == 16 {
+        c.v[vidx(vd, 0, 1)] = if vs < 16 { c.vc[vs.to_u64()] } else { 0 }
+        return
+    }
+    if kind == 17 {
+        if vd < 16 { set_control(mut c, vd.to_u64(), c.v[vidx(vs, 0, 1)]) }
+        return
+    }
+    let s = src(c, vs, n)
+    let x = fb(s[0])
+    let y = fb(s[1])
+    let z = fb(s[2])
+    let w = fb(s[3])
+    let o: [u32; 4] = [0; 4]
+    let out = n
+    match kind {
+        0 => o = [vmin(s[0], s[1]), vmax(s[0], s[1]), vmin(s[2], s[3]), vmax(s[2], s[3])]
+        1 => o = [vmin(s[0], s[3]), vmin(s[1], s[2]), vmax(s[1], s[2]), vmax(s[0], s[3])]
+        8 => o = [vmax(s[0], s[1]), vmin(s[0], s[1]), vmax(s[2], s[3]), vmin(s[2], s[3])]
+        9 => o = [vmax(s[0], s[3]), vmax(s[1], s[2]), vmin(s[1], s[2]), vmin(s[0], s[3])]
+        2 => o = [bf(x + y), bf(x - y), bf(z + w), bf(z - w)]
+        3 => o = [bf(x + z), bf(y + w), bf(x - z), bf(y - w)]
+        4 => o = [bf(1.0 - x), bf(1.0 - y), bf(1.0 - z), bf(1.0 - w)]
+        5 => {
+            o = [clampf(bf(1.0 - x), 0.0), clampf(s[0], 0.0), clampf(bf(1.0 - y), 0.0), clampf(s[1], 0.0)]
+            out = if n > 1 { 4 } else { 2 }
+        }
+        6 | 7 => {
+            let sum: f32 = 0.0
+            for i in 0..n.to_u64() { sum += fb(s[i]) }
+            o[0] = bf(if kind == 7 { sum / n.to_f32() } else { sum })
+            out = 1
+        }
+        10 => for i in 0u64..4 {
+            let f = s[i].to_i32()
+            o[i] = if s[i] & 0x7fffffff == 0 { 0 } else if f > 0 { F1 } else { 0xbf800000 }
+        }
+        25 | 26 | 27 => {
+            for i in 0u32..4 {
+                let p = s[i.to_u64()]
+                let r = p & 0xff
+                let g = (p >> 8) & 0xff
+                let b = (p >> 16) & 0xff
+                let a = p >> 24
+                let h = match kind {
+                    25 => (r >> 4) | ((g >> 4) << 4) | ((b >> 4) << 8) | ((a >> 4) << 12)
+                    26 => (r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a >> 7) << 15)
+                    _ => (r >> 3) | ((g >> 2) << 5) | ((b >> 3) << 11)
+                }
+                o[(i / 2).to_u64()] = o[(i / 2).to_u64()] | (h << ((i & 1) * 16))
+            }
+            out = if n > 2 { 2 } else { 1 }
+        }
+        _ => c.stop = .Fault { pc: at, op }
+    }
+    put(mut c, vd, out, o)
+}
+
+priv fn vmin(a: u32, b: u32) -> u32 { if order_key(a) < order_key(b) { a } else { b } }
+priv fn vmax(a: u32, b: u32) -> u32 { if order_key(a) > order_key(b) { a } else { b } }
+
+@overflow(wrap)
+priv fn matrices(mut c: Cpu, op: u32, at: u32, n: u32, sub: u32) {
+    let vd = op & 0x7f
+    let vs = (op >> 8) & 0x7f
+    let vt = (op >> 16) & 0x7f
+    match sub {
+        0 => { // vmmul
+            let o: [u32; 16] = [0; 16]
+            for a in 0..n {
+                for b in 0..n {
+                    let sum: f32 = 0.0
+                    for k in 0..n { sum += fb(c.v[midx(vs, b, k, n)]) * fb(c.v[midx(vt, a, k, n)]) }
+                    o[(a * 4 + b).to_u64()] = bf(sum)
+                }
+            }
+            put_matrix(mut c, vd, n, o)
+        }
+        1 | 2 | 3 => { // vtfm, vhtfm
+            let side = sub + 1
+            let t = get(c, vt, n)
+            let o: [u32; 4] = [0; 4]
+            for i in 0..side {
+                let sum: f32 = 0.0
+                for k in 0..side {
+                    let e = fb(c.v[midx(vs, i, k, side)])
+                    if k < n { sum += e * fb(t[k.to_u64()]) } else { sum += e }
+                }
+                o[i.to_u64()] = bf(sum)
+            }
+            put(mut c, vd, side, o)
+        }
+        4 => { // vmscl
+            let k = fb(c.v[vidx(vt, 0, 1)])
+            let o: [u32; 16] = [0; 16]
+            for a in 0..n {
+                for b in 0..n { o[(a * 4 + b).to_u64()] = bf(fb(c.v[midx(vs, a, b, n)]) * k) }
+            }
+            put_matrix(mut c, vd, n, o)
+        }
+        5 => {
+            let s = src(c, vs, n)
+            let t = tgt(c, vt, n)
+            let (x, y, z, w) = (fb(s[0]), fb(s[1]), fb(s[2]), fb(s[3]))
+            let (a, b, g, d) = (fb(t[0]), fb(t[1]), fb(t[2]), fb(t[3]))
+            let o: [u32; 4] = if n == 3 {
+                [bf(y * g - z * b), bf(z * a - x * g), bf(x * b - y * a), 0]
+            } else {
+                [
+                    bf(x * d + y * g - z * b + w * a), bf(-x * g + y * d + z * a + w * b),
+                    bf(x * b - y * a + z * d + w * g), bf(-x * a - y * b - z * g + w * d),
+                ]
+            }
+            put(mut c, vd, n, o)
+        }
+        7 => if (op >> 21) & 3 == 1 { // vrot
+            let ang = fb(c.v[vidx(vs, 0, 1)])
+            let imm = vt & 31
+            let sine = if imm & 16 != 0 { -vsin(ang) } else { vsin(ang) }
+            let si = ((imm >> 2) & 3).to_u64()
+            let ci = (imm & 3).to_u64()
+            let o: [u32; 4] = if si == ci { [bf(sine); 4] } else { [0; 4] }
+            o[si] = bf(sine)
+            o[ci] = bf(vcos(ang))
+            put(mut c, vd, n, o)
+        } else {
+            let o: [u32; 16] = [0; 16]
+            for a in 0..n {
+                for b in 0..n {
+                    o[(a * 4 + b).to_u64()] = match vt & 15 {
+                        0 => c.v[midx(vs, a, b, n)]
+                        3 => if a == b { F1 } else { 0 }
+                        6 => 0
+                        _ => F1
+                    }
+                }
+            }
+            put_matrix(mut c, vd, n, o)
+        }
+        _ => c.stop = .Fault { pc: at, op }
+    }
+}
+
+@overflow(wrap)
+priv fn put_matrix(mut c: Cpu, reg: u32, n: u32, o: [u32; 16]) {
+    for a in 0..n {
+        for b in 0..n { c.v[midx(reg, a, b, n)] = o[(a * 4 + b).to_u64()] }
+    }
+}
