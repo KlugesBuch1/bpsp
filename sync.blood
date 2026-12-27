@@ -1,0 +1,812 @@
+/// What threads can wait for, and the calls on semaphores, event flags, mutexes, mailboxes,
+/// message pipes and memory pools.
+namespace bpsp
+
+/// Tries to complete wait `w` for thread `tid` now. `.None` means it must (go on) wait.
+@overflow(wrap)
+pub fn Emu.acquire(mut e: Emu, mut w: Wait, tid: u32) -> Option<u32> {
+    let kind: Kind = match w.on {
+        .Sema => .Sema
+        .Flag => .Flag
+        .Mutex => .Mutex
+        .LwMutex => .LwMutex
+        .Mbx => .Mbx
+        .Pipe => .Pipe
+        .Fpl => .Fpl
+        .Vpl => .Vpl
+        _ => return .None
+    }
+    let .Some(k) = e.obj(w.id, kind) else { return .None }
+    match w.on {
+        .Sema => {
+            if e.objs[k].count < w.a { return .None }
+            e.objs[k].count -= w.a
+        }
+        .Flag => {
+            let bits = e.objs[k].count
+            let hit = if w.b & 1 != 0 { bits & w.a != 0 } else { bits & w.a == w.a }
+            if !hit { return .None }
+            if w.out != 0 { e.mem.w32(w.out, bits) }
+            if w.b & 0x20 != 0 { e.objs[k].count = bits & ~w.a }
+            if w.b & 0x10 != 0 { e.objs[k].count = 0 }
+        }
+        .Mutex => {
+            if e.objs[k].count != 0 { return .None }
+            e.objs[k].count = w.a
+            e.objs[k].owner = tid
+        }
+        .LwMutex => {
+            let at = e.objs[k].addr
+            if e.mem.r32(at) != 0 { return .None }
+            e.mem.w32(at, w.a)
+            e.mem.w32(at + 4, tid)
+        }
+        .Mbx => {
+            if e.objs[k].count == 0 { return .None }
+            // A circular list through each packet's first word; `addr` is the first.
+            let first = e.objs[k].addr
+            e.mem.w32(w.out, first)
+            e.objs[k].count -= 1
+            if e.objs[k].count == 0 {
+                e.objs[k].addr = 0
+            } else {
+                let next = e.mem.r32(first)
+                let last = first
+                for _i in 0..e.objs[k].count { last = e.mem.r32(last) }
+                e.mem.w32(last, next)
+                e.objs[k].addr = next
+            }
+        }
+        .Pipe => return e.pipe_step(k, mut w)
+        .Fpl => {
+            let bs = e.objs[k].size
+            let used = e.objs[k].used.len().to_u32()
+            if used >= e.objs[k].max { return .None }
+            // Blocks are handed out round-robin from the last one.
+            let n = e.objs[k].max
+            for i in 0..n {
+                let b = (e.objs[k].init + i) % n
+                if !e.objs[k].used.any({ u => u.0 == b }) {
+                    e.objs[k].used.push((b, 1))
+                    e.objs[k].init = (b + 1) % n
+                    if w.out != 0 { e.mem.w32(w.out, e.objs[k].addr + b * bs) }
+                    break
+                }
+            }
+        }
+        _ => {
+            let .Some(a) = e.vpl_alloc(k, w.a) else { return .None }
+            if w.out != 0 { e.mem.w32(w.out, a) }
+        }
+    }
+    .Some(0)
+}
+
+/// Moves what a pipe transfer can move now.
+@overflow(wrap)
+priv fn Emu.pipe_step(mut e: Emu, k: u64, mut w: Wait) -> Option<u32> {
+    let len = w.b & 0x7fffffff
+    let any = w.b >> 31 == 1
+    if w.sending {
+        // Room is the free buffer plus what receivers are waiting for.
+        let want = e.objs[k].max
+        for i in e.waiters(w.id) {
+            let r = e.threads[i].wait
+            if !r.sending { want += (r.b & 0x7fffffff) - r.done }
+        }
+        let have = e.objs[k].data.len().to_u32()
+        let cap = e.objs[k].size + want
+        let n = std.num.min(if cap > have { cap - have } else { 0 }, len - w.done)
+        if n > 0 {
+            e.objs[k].data.push_bytes(e.mem.bytes(w.a + w.done, n))
+            w.done += n
+        }
+    } else {
+        let n = std.num.min(e.objs[k].data.len().to_u32(), len - w.done)
+        if n > 0 {
+            e.mem.write(w.a + w.done, e.objs[k].data.view_of()[0..n.to_u64()])
+            let rest = e.objs[k].data.len() - n.to_u64()
+            e.objs[k].data.copy_within(0, n.to_u64(), rest)
+            e.objs[k].data.truncate(rest)
+            w.done += n
+        }
+    }
+    if w.done == len || (any && w.done > 0) {
+        if w.out != 0 { e.mem.w32(w.out, w.done) }
+        return .Some(0)
+    }
+    .None
+}
+
+// Memory partitions: one sorted list of blocks over user memory.
+
+const USER_LO: u32 = 0x08800000
+const USER_HI: u32 = 0x0a000000
+
+@overflow(wrap)
+pub fn Emu.add_block(mut e: Emu, name: str, addr: u32, size: u32, uid: u32) {
+    let at = 0u64
+    while at < e.blocks.len() && e.blocks[at].addr < addr { at += 1 }
+    let _ = try e.blocks.insert(at, Block { uid, name: name.clone(), addr, size })
+}
+
+/// Allocates `size` bytes low, high (1) or at `want` (2). 3 and 4 are low and high aligned to `want`.
+@overflow(wrap)
+pub fn Emu.alloc(mut e: Emu, name: str, how: u32, size: u32, want: u32, uid: u32) -> Option<u32> {
+    if size == 0 || size > USER_HI - USER_LO { return .None }
+    let size = (size + 255) & 0xffffff00
+    let align = if how >= 3 { std.num.max(want, 256) } else { 256 }
+    let best: Option<u32> = .None
+    let lo = USER_LO
+    for i in 0..e.blocks.len() + 1 {
+        let hi = if i < e.blocks.len() { e.blocks[i].addr } else { USER_HI }
+        if hi > lo && hi - lo >= size {
+            match how {
+                0 | 3 => {
+                    let a = (lo + align - 1) & ~(align - 1)
+                    if a + size <= hi && best is .None { best = .Some(a) }
+                }
+                1 | 4 => {
+                    let a = (hi - size) & ~(align - 1)
+                    if a >= lo { best = .Some(a) }
+                }
+                _ => {
+                    let a = want & 0xffffff00
+                    if a >= lo && a <= hi - size { best = .Some(a) }
+                }
+            }
+        }
+        if i < e.blocks.len() { lo = std.num.max(lo, e.blocks[i].addr + e.blocks[i].size) }
+    }
+    let .Some(a) = best else { return .None }
+    e.add_block(name, a, size, uid)
+    .Some(a)
+}
+
+@overflow(wrap)
+pub fn Emu.free_named(mut e: Emu, uid: u32) -> bool {
+    let n = e.blocks.len()
+    e.blocks.retain { b => b.uid != uid }
+    e.blocks.len() < n
+}
+
+/// (largest free block, total free bytes)
+@overflow(wrap)
+pub fn Emu.free_memory(e: Emu) -> (u32, u32) {
+    let max = 0u32
+    let total = 0u32
+    let lo = USER_LO
+    for i in 0..e.blocks.len() + 1 {
+        let hi = if i < e.blocks.len() { e.blocks[i].addr } else { USER_HI }
+        if hi > lo {
+            max = std.num.max(max, hi - lo)
+            total += hi - lo
+        }
+        if i < e.blocks.len() { lo = std.num.max(lo, e.blocks[i].addr + e.blocks[i].size) }
+    }
+    (max, total)
+}
+
+// A variable pool keeps an 8-byte header before each block and 0x20 bytes of its own.
+
+@overflow(wrap)
+priv fn Emu.vpl_alloc(mut e: Emu, k: u64, size: u32) -> Option<u32> {
+    let need = ((size + 7) & 0xfffffff8) + 8
+    let end = e.objs[k].size
+    // Taken from the top of the first gap that fits, searching from the end.
+    let hi = end
+    for r in 0..e.objs[k].used.len() + 1 {
+        let i = e.objs[k].used.len() - r
+        let lo = if i == 0 { 0 } else { e.objs[k].used[i - 1].0 + e.objs[k].used[i - 1].1 }
+        if hi - lo >= need {
+            let at = hi - need
+            let _ = try e.objs[k].used.insert(i, (at, need))
+            return .Some(e.objs[k].addr + 0x18 + at + 8)
+        }
+        if i > 0 { hi = e.objs[k].used[i - 1].0 }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn Emu.vpl_free_size(e: Emu, k: u64) -> u32 {
+    let used = 0u32
+    for u in e.objs[k].used { used += u.1 }
+    e.objs[k].size - used
+}
+
+// Calls. Arguments come from the CPU's registers.
+
+@inline
+@overflow(wrap)
+pub fn Emu.a(e: Emu, i: u32) -> u32 { e.cpu.g(4 + i) }
+
+/// An object's name; the kernel keeps 31 bytes.
+@overflow(wrap)
+pub fn Emu.name_arg(e: Emu, a: u32) -> str { e.mem.cstr(a, 31) }
+
+/// The code for "no such object" of `kind`.
+@overflow(wrap)
+pub fn unknown(kind: Kind) -> u32 {
+    match kind {
+        .Sema => 0x80020199
+        .Flag => 0x8002019a
+        .Mbx => 0x8002019b
+        .Vpl => 0x8002019c
+        .Fpl => 0x8002019d
+        .Pipe => 0x8002019e
+        .Alarm => 0x8002019f
+        .Handler => 0x800201a0
+        .Callback => 0x800201a1
+        .VTimer => 0x800201be
+        .Tls => 0x800201c0
+        .Mutex => 0x800201c3
+        .LwMutex => 0x800201ca
+    }
+}
+
+@overflow(wrap)
+pub fn Emu.add(mut e: Emu, move o: Obj) -> u32 {
+    let uid = e.uid()
+    o.uid = uid
+    e.objs.push(move o)
+    uid
+}
+
+@overflow(wrap)
+pub fn Emu.delete(mut e: Emu, uid: u32, kind: Kind) -> u32 {
+    if e.obj(uid, kind) is .None { return unknown(kind) }
+    let _ = e.release_all(uid, E_DELETE)
+    e.objs.retain { o => o.uid != uid }
+    let _ = e.free_named(uid)
+    0
+}
+
+/// Fills a `Refer*Status` structure: its size, the name and `words`, cut to the size asked for.
+@overflow(wrap)
+pub fn Emu.put_info(mut e: Emu, at: u32, name: str, words: [u32]) -> u32 {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(36 + words.len().to_u32() * 4)
+    let n: [u8] = name
+    for i in 0u64..32 { b.push_byte(if i < n.len() && i < 31 { n[i] } else { 0 }) }
+    for w in words { b.push_u32_le(w) }
+    let size = std.num.min(e.mem.r32(at).to_u64(), b.len())
+    e.mem.write(at, b.view_of()[0..size])
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.sema_create(mut e: Emu) -> u32 {
+    if e.a(0) == 0 { return 0x80020001 }
+    if e.a(1) >= 0x200 { return E_ATTR }
+    e.add(Obj { uid: 0, kind: .Sema, name: e.name_arg(e.a(0)), attr: e.a(1), init: e.a(2), count: e.a(2), max: e.a(3) })
+}
+
+@overflow(wrap)
+pub fn Emu.sema_signal(mut e: Emu) -> u32 {
+    let id = e.a(0)
+    let .Some(k) = e.obj(id, .Sema) else { return unknown(.Sema) }
+    let n = e.objs[k].count.to_i32().to_i64() + e.a(1).to_i32().to_i64() - e.waiters(id).len().to_i64()
+    if n > e.objs[k].max.to_i32().to_i64() { return 0x800201ae }
+    e.objs[k].count = e.objs[k].count.wrapping_add(e.a(1))
+    e.poke(id)
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.sema_wait(mut e: Emu, cb: bool) -> u32 {
+    let (id, n) = (e.a(0), e.a(1))
+    let .Some(k) = e.obj(id, .Sema) else { return unknown(.Sema) }
+    if n.to_i32() <= 0 || n > e.objs[k].max { return E_COUNT }
+    e.wait_on(Wait { on: .Sema, id, a: n, timeout: e.a(2), cb })
+}
+
+@overflow(wrap)
+pub fn Emu.sema_poll(mut e: Emu) -> u32 {
+    let (id, n) = (e.a(0), e.a(1))
+    if n.to_i32() <= 0 { return E_COUNT }
+    if e.obj(id, .Sema) is .None { return unknown(.Sema) }
+    let w = Wait { on: .Sema, id, a: n }
+    e.acquire(mut w, e.cur) ?? 0x800201ad
+}
+
+/// `sceKernelCancel*`: resets the object to `count` and sends every waiter away.
+@overflow(wrap)
+pub fn Emu.sema_cancel(mut e: Emu) -> u32 {
+    let id = e.a(0)
+    let .Some(k) = e.obj(id, .Sema) else { return unknown(.Sema) }
+    if e.a(1).to_i32() > e.objs[k].max.to_i32() { return E_COUNT }
+    e.objs[k].count = if e.a(1).to_i32() < 0 { e.objs[k].init } else { e.a(1) }
+    let n = e.release_all(id, E_CANCEL)
+    if e.a(2) != 0 { e.mem.w32(e.a(2), n) }
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.sema_refer(mut e: Emu) -> u32 {
+    let .Some(k) = e.obj(e.a(0), .Sema) else { return unknown(.Sema) }
+    let o: view Obj = e.objs[k]
+    let w: [u32; 5] = [o.attr, o.init, o.count, o.max, e.waiters(o.uid).len().to_u32()]
+    let name = o.name.clone()
+    e.put_info(e.a(1), name, w)
+}
+
+@overflow(wrap)
+pub fn Emu.flag_create(mut e: Emu) -> u32 {
+    if e.a(0) == 0 { return 0x80020001 }
+    if e.a(1) & 0xfffffd00 != 0 { return E_ATTR }
+    e.add(Obj { uid: 0, kind: .Flag, name: e.name_arg(e.a(0)), attr: e.a(1), init: e.a(2), count: e.a(2) })
+}
+
+@overflow(wrap)
+pub fn Emu.flag_set(mut e: Emu, set: bool) -> u32 {
+    let id = e.a(0)
+    let .Some(k) = e.obj(id, .Flag) else { return unknown(.Flag) }
+    if set { e.objs[k].count = e.objs[k].count | e.a(1) } else { e.objs[k].count = e.objs[k].count & e.a(1) }
+    if set { e.poke(id) }
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.flag_wait(mut e: Emu, cb: bool, poll: bool) -> u32 {
+    let (id, bits, mode, out) = (e.a(0), e.a(1), e.a(2), e.a(3))
+    if mode & 0xffffffce != 0 || mode & 0x30 == 0x30 { return E_MODE }
+    if bits == 0 { return 0x800201b1 }
+    let .Some(k) = e.obj(id, .Flag) else { return unknown(.Flag) }
+    let w = Wait { on: .Flag, id, a: bits, b: mode, out, timeout: if poll { 0 } else { e.a(4) }, cb }
+    if poll {
+        if e.objs[k].attr & 0x200 == 0 && !e.waiters(id).is_empty() { return 0x800201b0 }
+        if e.acquire(mut w, e.cur) is .Some(r) { return r }
+        if out != 0 { e.mem.w32(out, e.objs[k].count) }
+        return 0x800201af
+    }
+    // Attribute 0x200 lets more than one thread wait.
+    if e.objs[k].attr & 0x200 == 0 && !e.waiters(id).is_empty() { return 0x800201b0 }
+    e.wait_on(w)
+}
+
+@overflow(wrap)
+pub fn Emu.flag_cancel(mut e: Emu) -> u32 {
+    let id = e.a(0)
+    let .Some(k) = e.obj(id, .Flag) else { return unknown(.Flag) }
+    e.objs[k].count = e.a(1)
+    let n = e.release_all(id, E_CANCEL)
+    if e.a(2) != 0 { e.mem.w32(e.a(2), n) }
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.flag_refer(mut e: Emu) -> u32 {
+    let .Some(k) = e.obj(e.a(0), .Flag) else { return unknown(.Flag) }
+    let o: view Obj = e.objs[k]
+    let w: [u32; 4] = [o.attr, o.init, o.count, e.waiters(o.uid).len().to_u32()]
+    let name = o.name.clone()
+    e.put_info(e.a(1), name, w)
+}
+
+@overflow(wrap)
+pub fn Emu.mutex_create(mut e: Emu) -> u32 {
+    if e.a(0) == 0 { return 0x80020001 }
+    if e.a(1) & 0xfffff400 != 0 { return E_ATTR }
+    let n = e.a(2)
+    if n.to_i32() < 0 || (e.a(1) & 0x200 == 0 && n > 1) { return E_COUNT }
+    e.add(Obj {
+        uid: 0, kind: .Mutex, name: e.name_arg(e.a(0)), attr: e.a(1), init: n, count: n,
+        owner: if n > 0 { e.cur } else { 0 },
+    })
+}
+
+@overflow(wrap)
+pub fn Emu.mutex_lock(mut e: Emu, cb: bool, wait: bool) -> u32 {
+    let (id, n) = (e.a(0), e.a(1))
+    let .Some(k) = e.obj(id, .Mutex) else { return unknown(.Mutex) }
+    let recursive = e.objs[k].attr & 0x200 != 0
+    if n.to_i32() <= 0 || (!recursive && n > 1) { return E_COUNT }
+    if e.objs[k].count > 0 && e.objs[k].owner == e.cur {
+        if !recursive { return 0x800201c8 }
+        if n.to_i64() + e.objs[k].count.to_i64() > 0x7fffffff { return 0x800201c6 }
+        e.objs[k].count += n
+        return 0
+    }
+    let w = Wait { on: .Mutex, id, a: n, timeout: if wait { e.a(2) } else { 0 }, cb }
+    if !wait { return e.acquire(mut w, e.cur) ?? 0x800201c4 }
+    e.wait_on(w)
+}
+
+@overflow(wrap)
+pub fn Emu.mutex_unlock(mut e: Emu) -> u32 {
+    let (id, n) = (e.a(0), e.a(1))
+    let .Some(k) = e.obj(id, .Mutex) else { return unknown(.Mutex) }
+    if n.to_i32() <= 0 || (e.objs[k].attr & 0x200 == 0 && n > 1) { return E_COUNT }
+    if e.objs[k].count == 0 || e.objs[k].owner != e.cur { return 0x800201c5 }
+    if n > e.objs[k].count { return 0x800201c7 }
+    e.objs[k].count -= n
+    if e.objs[k].count == 0 {
+        e.objs[k].owner = 0
+        e.poke(id)
+    }
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.mutex_cancel(mut e: Emu) -> u32 {
+    let (id, n) = (e.a(0), e.a(1))
+    let .Some(k) = e.obj(id, .Mutex) else { return unknown(.Mutex) }
+    if n.to_i32() > 0 && e.objs[k].attr & 0x200 == 0 && n > 1 { return E_COUNT }
+    let c = if n.to_i32() < 0 { e.objs[k].init } else { n }
+    e.objs[k].count = c
+    e.objs[k].owner = if c > 0 { e.cur } else { 0 }
+    let gone = e.release_all(id, E_CANCEL)
+    if e.a(2) != 0 { e.mem.w32(e.a(2), gone) }
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.mutex_refer(mut e: Emu) -> u32 {
+    let .Some(k) = e.obj(e.a(0), .Mutex) else { return unknown(.Mutex) }
+    let o: view Obj = e.objs[k]
+    let w: [u32; 5] = [o.attr, o.init, o.count, if o.count > 0 { o.owner } else { 0xffffffff }, e.waiters(o.uid).len().to_u32()]
+    let name = o.name.clone()
+    e.put_info(e.a(1), name, w)
+}
+
+// Lightweight mutexes live in 32 bytes of guest memory: count, owner, attributes, waiters, uid.
+
+@overflow(wrap)
+pub fn Emu.lw_create(mut e: Emu) -> u32 {
+    let at = e.a(0)
+    if e.a(1) == 0 { return 0x80020001 }
+    if e.a(2) >= 0x400 { return E_ATTR }
+    let n = e.a(3)
+    if n.to_i32() < 0 || (e.a(2) & 0x200 == 0 && n > 1) { return E_COUNT }
+    let uid = e.add(Obj { uid: 0, kind: .LwMutex, name: e.name_arg(e.a(1)), attr: e.a(2), init: n, addr: at })
+    e.mem.fill(at, 0, 32)
+    e.mem.w32(at, n)
+    if n > 0 { e.mem.w32(at + 4, e.cur) }
+    e.mem.w32(at + 8, e.a(2))
+    e.mem.w32(at + 16, uid)
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.lw_delete(mut e: Emu) -> u32 {
+    let at = e.a(0)
+    if at == 0 { return E_ILLEGAL_ADDR }
+    let uid = e.mem.r32(at + 16)
+    let r = e.delete(uid, .LwMutex)
+    if r == 0 {
+        e.mem.fill(at, 0, 32)
+        e.mem.w32(at + 4, 0xffffffff)
+        e.mem.w32(at + 16, 0xffffffff)
+    }
+    r
+}
+
+@overflow(wrap)
+pub fn Emu.lw_lock(mut e: Emu, cb: bool, wait: bool, code: u32) -> u32 {
+    let (at, n) = (e.a(0), e.a(1))
+    let id = e.mem.r32(at + 16)
+    let recursive = e.mem.r32(at + 8) & 0x200 != 0
+    if n.to_i32() <= 0 || (!recursive && n > 1) { return if wait { E_COUNT } else { code } }
+    let count = e.mem.r32(at)
+    if e.mem.r32(at + 4) == 0xffffffff { return if wait { unknown(.LwMutex) } else { code } }
+    if count == 0 {
+        // Free: the library takes it without asking the kernel, or checking the id.
+        e.mem.w32(at, n)
+        e.mem.w32(at + 4, e.cur)
+        return 0
+    }
+    if count > 0 && e.mem.r32(at + 4) == e.cur {
+        if !recursive { return if wait { 0x800201cf } else { code } }
+        if n.to_i64() + count.to_i64() > 0x7fffffff { return if wait { 0x800201cd } else { code } }
+        e.mem.w32(at, count + n)
+        return 0
+    }
+    let w = Wait { on: .LwMutex, id, a: n, timeout: if wait { e.a(2) } else { 0 }, cb }
+    if !wait { return code }
+    if e.obj(id, .LwMutex) is .None { return unknown(.LwMutex) }
+    e.wait_on(w)
+}
+
+@overflow(wrap)
+pub fn Emu.lw_unlock(mut e: Emu) -> u32 {
+    let (at, n) = (e.a(0), e.a(1))
+    let id = e.mem.r32(at + 16)
+    if n.to_i32() <= 0 || (e.mem.r32(at + 8) & 0x200 == 0 && n > 1) { return E_COUNT }
+    let count = e.mem.r32(at)
+    if count == 0 || e.mem.r32(at + 4) != e.cur { return 0x800201cc }
+    if n > count { return 0x800201ce }
+    e.mem.w32(at, count - n)
+    if count == n {
+        e.mem.w32(at + 4, 0)
+        e.poke(id)
+    }
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.lw_refer(mut e: Emu, id: u32) -> u32 {
+    let .Some(k) = e.obj(id, .LwMutex) else { return unknown(.LwMutex) }
+    let o: view Obj = e.objs[k]
+    let at = o.addr
+    let count = e.mem.r32(at)
+    let w: [u32; 7] = [
+        o.attr, o.uid, at, o.init, count, if count > 0 { e.mem.r32(at + 4) } else { 0xffffffff }, e.waiters(id).len().to_u32(),
+    ]
+    let name = o.name.clone()
+    e.put_info(e.a(1), name, w)
+}
+
+@overflow(wrap)
+pub fn Emu.mbx_create(mut e: Emu) -> u32 {
+    if e.a(0) == 0 { return 0x80020001 }
+    if e.a(1) & 0xfffffa00 != 0 { return E_ATTR }
+    e.add(Obj { uid: 0, kind: .Mbx, name: e.name_arg(e.a(0)), attr: e.a(1) })
+}
+
+@overflow(wrap)
+pub fn Emu.mbx_send(mut e: Emu) -> u32 {
+    let (id, pkt) = (e.a(0), e.a(1))
+    let .Some(k) = e.obj(id, .Mbx) else { return unknown(.Mbx) }
+    if !e.mem.ok(pkt) { return E_ILLEGAL_ADDR }
+    let n = e.objs[k].count
+    if n == 0 {
+        e.mem.w32(pkt, pkt)
+        e.objs[k].addr = pkt
+    } else {
+        // Attribute 0x400 sorts by the priority byte after the link.
+        let first = e.objs[k].addr
+        let last = first
+        for _i in 1..n { last = e.mem.r32(last) }
+        let at = last
+        if e.objs[k].attr & 0x400 != 0 {
+            let p = e.mem.r8(pkt + 4)
+            let prev = last
+            let cur = first
+            for _i in 0..n {
+                if p < e.mem.r8(cur + 4) {
+                    at = prev
+                    if cur == first { e.objs[k].addr = pkt }
+                    break
+                }
+                prev = cur
+                cur = e.mem.r32(cur)
+            }
+        }
+        e.mem.w32(pkt, e.mem.r32(at))
+        e.mem.w32(at, pkt)
+    }
+    e.objs[k].count += 1
+    e.poke(id)
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.mbx_receive(mut e: Emu, cb: bool, poll: bool) -> u32 {
+    let id = e.a(0)
+    if e.obj(id, .Mbx) is .None { return unknown(.Mbx) }
+    let w = Wait { on: .Mbx, id, out: e.a(1), timeout: if poll { 0 } else { e.a(2) }, cb }
+    if poll { return e.acquire(mut w, e.cur) ?? 0x800201b2 }
+    e.wait_on(w)
+}
+
+@overflow(wrap)
+pub fn Emu.cancel_waits(mut e: Emu, kind: Kind) -> u32 {
+    let id = e.a(0)
+    if e.obj(id, kind) is .None { return unknown(kind) }
+    let n = e.release_all(id, E_CANCEL)
+    if e.a(1) != 0 { e.mem.w32(e.a(1), n) }
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.mbx_refer(mut e: Emu) -> u32 {
+    let .Some(k) = e.obj(e.a(0), .Mbx) else { return unknown(.Mbx) }
+    let o: view Obj = e.objs[k]
+    let w: [u32; 4] = [o.attr, e.waiters(o.uid).len().to_u32(), o.count, o.addr]
+    let name = o.name.clone()
+    e.put_info(e.a(1), name, w)
+}
+
+/// Why a program may not allocate in memory partition `p`, if it may not. 2 and 6 are its own.
+priv fn bad_partition(p: u32) -> Option<u32> {
+    if p < 1 || p > 6 { .Some(0x800200d2) } else if p == 2 || p == 6 { .None } else { .Some(0x800200d1) }
+}
+
+@overflow(wrap)
+pub fn Emu.pipe_create(mut e: Emu) -> u32 {
+    if e.a(0) == 0 { return E_NO_MEMORY }
+    if bad_partition(e.a(1)) is .Some(r) { return r }
+    if e.a(2) & 0xffff8e00 != 0 { return E_ATTR }
+    let size = e.a(3)
+    let name = e.name_arg(e.a(0))
+    let uid = e.add(Obj { uid: 0, kind: .Pipe, name: name.clone(), attr: e.a(2), size })
+    if size > 0 && e.alloc(name, (e.a(2) >> 14) & 1, size, 0, uid) is .None {
+        e.objs.retain { o => o.uid != uid }
+        return E_NO_MEMORY
+    }
+    uid
+}
+
+@overflow(wrap)
+pub fn Emu.pipe_transfer(mut e: Emu, sending: bool, cb: bool, wait: bool) -> u32 {
+    let (id, buf, len, mode, out) = (e.a(0), e.a(1), e.a(2), e.a(3), e.a(4))
+    if len.to_i32() < 0 { return E_ILLEGAL_ADDR }
+    if len > 0 && !e.mem.ok(buf) { return E_ILLEGAL_ADDR }
+    if mode > 1 { return E_MODE }
+    let .Some(k) = e.obj(id, .Pipe) else { return unknown(.Pipe) }
+    if e.objs[k].size > 0 && len > e.objs[k].size { return 0x800201bc }
+    let w = Wait { on: .Pipe, id, a: buf, b: len | (mode << 31), sending, out, timeout: if wait { e.a(5) } else { 0 }, cb }
+    // Whoever came first is served first.
+    let ahead = false
+    for i in e.waiters(id) { if e.threads[i].wait.sending == sending { ahead = true } }
+    if len == 0 {
+        if wait && out != 0 { e.mem.w32(out, 0) }
+        return 0
+    }
+    if !wait {
+        let full: u32 = if sending { 0x800201b3 } else { 0x800201b4 }
+        if ahead { return full }
+        // Pull from blocked senders, or check there is room, before touching anything.
+        if !sending {
+            e.objs[k].max = len
+            e.poke(id)
+            e.objs[k].max = 0
+            let have = e.objs[k].data.len().to_u32()
+            if have < len && (mode == 0 || have == 0) { return full }
+        } else {
+            let room = e.objs[k].size.wrapping_sub(e.objs[k].data.len().to_u32())
+            for i in e.waiters(id) { room += (e.threads[i].wait.b & 0x7fffffff) - e.threads[i].wait.done }
+            if room < len && (mode == 0 || room == 0) { return full }
+        }
+        let r = e.acquire(mut w, e.cur) ?? full
+        e.poke(id)
+        return r
+    }
+    if ahead {
+        let no = e.cannot_wait()
+        if no != 0 { return no }
+        let me = e.me()
+        if w.timeout != 0 { w.until = e.now + e.mem.r32(w.timeout).to_u64() * CLOCK_MHZ }
+        e.threads[me].wait = w
+        e.threads[me].state = .Waiting
+        e.to_back(me)
+        e.unload()
+        e.poke(id)
+        return 0
+    }
+    e.wait_on(w)
+}
+
+@overflow(wrap)
+pub fn Emu.pipe_cancel(mut e: Emu) -> u32 {
+    let id = e.a(0)
+    let .Some(k) = e.obj(id, .Pipe) else { return unknown(.Pipe) }
+    let sent = 0u32
+    let got = 0u32
+    for i in e.waiters(id) {
+        if e.threads[i].wait.sending { sent += 1 } else { got += 1 }
+        e.wake(i, E_CANCEL)
+    }
+    e.objs[k].data.clear()
+    if e.a(1) != 0 { e.mem.w32(e.a(1), sent) }
+    if e.a(2) != 0 { e.mem.w32(e.a(2), got) }
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.pipe_refer(mut e: Emu) -> u32 {
+    let .Some(k) = e.obj(e.a(0), .Pipe) else { return unknown(.Pipe) }
+    let o: view Obj = e.objs[k]
+    let sending = 0u32
+    let all = e.waiters(o.uid)
+    for i in all { if e.threads[i].wait.sending { sending += 1 } }
+    let w: [u32; 5] = [o.attr, o.size, o.size.wrapping_sub(o.data.len().to_u32()), sending, all.len().to_u32() - sending]
+    let name = o.name.clone()
+    e.put_info(e.a(1), name, w)
+}
+
+@overflow(wrap)
+pub fn Emu.fpl_create(mut e: Emu) -> u32 {
+    if e.a(0) == 0 { return E_NO_MEMORY }
+    if bad_partition(e.a(1)) is .Some(r) { return r }
+    if e.a(2) & 0xffffbe00 != 0 { return E_ATTR }
+    let (size, n, opt) = (e.a(3), e.a(4), e.a(5))
+    if size == 0 || n == 0 || size.to_u64() * n.to_u64() > 0x7fffffff { return 0x800201b7 }
+    let align = if opt != 0 && e.mem.r32(opt) >= 8 { std.num.max(e.mem.r32(opt + 4), 4) } else { 4 }
+    if align & (align - 1) != 0 { return 0x800200d2 }
+    let bs = (size + align - 1) & ~(align - 1)
+    let name = e.name_arg(e.a(0))
+    let uid = e.add(Obj { uid: 0, kind: .Fpl, name: name.clone(), attr: e.a(2), size: bs, max: n, arg: size })
+    let .Some(at) = e.alloc(name, (e.a(2) >> 14) & 1, bs * n, 0, uid) else {
+        e.objs.retain { o => o.uid != uid }
+        return E_NO_MEMORY
+    }
+    let k = e.obj(uid, .Fpl) ?? 0
+    e.objs[k].addr = at
+    uid
+}
+
+@overflow(wrap)
+pub fn Emu.fpl_take(mut e: Emu, cb: bool, wait: bool) -> u32 {
+    let id = e.a(0)
+    if e.obj(id, .Fpl) is .None { return unknown(.Fpl) }
+    let w = Wait { on: .Fpl, id, out: e.a(1), timeout: if wait { e.a(2) } else { 0 }, cb }
+    if !wait { return e.acquire(mut w, e.cur) ?? E_NO_MEMORY }
+    e.wait_on(w)
+}
+
+@overflow(wrap)
+pub fn Emu.fpl_free(mut e: Emu) -> u32 {
+    let (id, at) = (e.a(0), e.a(1))
+    let .Some(k) = e.obj(id, .Fpl) else { return unknown(.Fpl) }
+    let off = at.wrapping_sub(e.objs[k].addr)
+    if off >= e.objs[k].size * e.objs[k].max { return E_ILLEGAL_ADDR }
+    let b = off / e.objs[k].size
+    let n = e.objs[k].used.len()
+    e.objs[k].used.retain { u => u.0 != b }
+    if e.objs[k].used.len() == n { return 0x800201b6 }
+    e.poke(id)
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.fpl_refer(mut e: Emu) -> u32 {
+    let .Some(k) = e.obj(e.a(0), .Fpl) else { return unknown(.Fpl) }
+    let o: view Obj = e.objs[k]
+    let w: [u32; 5] = [o.attr, o.arg, o.max, o.max - o.used.len().to_u32(), e.waiters(o.uid).len().to_u32()]
+    let name = o.name.clone()
+    e.put_info(e.a(1), name, w)
+}
+
+@overflow(wrap)
+pub fn Emu.vpl_create(mut e: Emu) -> u32 {
+    if e.a(0) == 0 { return 0x80020001 }
+    if bad_partition(e.a(1)) is .Some(r) { return r }
+    if e.a(2) & 0xffffbc00 != 0 { return E_ATTR }
+    let asked = e.a(3)
+    if asked == 0 { return 0x800201b7 }
+    if asked.to_i32() < 0 { return E_NO_MEMORY }
+    let size = (std.num.max(asked, 0x30) + 7) & 0xfffffff8
+    let name = e.name_arg(e.a(0))
+    let uid = e.add(Obj { uid: 0, kind: .Vpl, name: name.clone(), attr: e.a(2), size: size - 0x20 })
+    let .Some(at) = e.alloc(name, (e.a(2) >> 14) & 1, size, 0, uid) else {
+        e.objs.retain { o => o.uid != uid }
+        return E_NO_MEMORY
+    }
+    let k = e.obj(uid, .Vpl) ?? 0
+    e.objs[k].addr = at
+    uid
+}
+
+@overflow(wrap)
+pub fn Emu.vpl_take(mut e: Emu, cb: bool, wait: bool) -> u32 {
+    let (id, size) = (e.a(0), e.a(1))
+    let .Some(k) = e.obj(id, .Vpl) else { return unknown(.Vpl) }
+    if size == 0 || size > e.objs[k].size { return 0x800201b7 }
+    let w = Wait { on: .Vpl, id, a: size, out: e.a(2), timeout: if wait { e.a(3) } else { 0 }, cb }
+    if !wait { return e.acquire(mut w, e.cur) ?? E_NO_MEMORY }
+    e.wait_on(w)
+}
+
+@overflow(wrap)
+pub fn Emu.vpl_free(mut e: Emu) -> u32 {
+    let (id, at) = (e.a(0), e.a(1))
+    if !e.mem.ok(at) { return E_ILLEGAL_ADDR }
+    let .Some(k) = e.obj(id, .Vpl) else { return unknown(.Vpl) }
+    let off = at.wrapping_sub(e.objs[k].addr).wrapping_sub(0x20)
+    let n = e.objs[k].used.len()
+    e.objs[k].used.retain { u => u.0 != off }
+    if e.objs[k].used.len() == n { return 0x800201b6 }
+    e.poke(id)
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.vpl_refer(mut e: Emu) -> u32 {
+    let .Some(k) = e.obj(e.a(0), .Vpl) else { return unknown(.Vpl) }
+    let o: view Obj = e.objs[k]
+    let w: [u32; 4] = [o.attr, o.size, e.vpl_free_size(k), e.waiters(o.uid).len().to_u32()]
+    let name = o.name.clone()
+    e.put_info(e.a(1), name, w)
+}
