@@ -770,7 +770,6 @@ priv fn beyond(vs: [Vert]) -> bool {
     m != 0
 }
 
-/// Assembles primitives: 0 points, 1 lines, 2 line strip, 3 triangles, 4 strip, 5 fan, 6 sprites.
 /// What the registers say about drawing, with the palette at hand.
 priv fn Ge.pipe(mut g: Ge, through: bool) -> Pipe {
     let fmt = g.reg[0xc5] & 3
@@ -784,6 +783,7 @@ priv fn Ge.pipe(mut g: Ge, through: bool) -> Pipe {
     Pipe.new(g, through)
 }
 
+/// Assembles primitives: 0 points, 1 lines, 2 line strip, 3 triangles, 4 strip, 5 fan, 6 sprites.
 @overflow(wrap)
 priv fn Emu.draw(mut e: Emu, l: Layout, kind: u32, vs: Vec<Vert>) {
     let n = vs.len()
