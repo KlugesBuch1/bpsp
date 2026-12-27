@@ -1,0 +1,115 @@
+/// The PSP's physical memory: 32 MiB of RAM, 2 MiB of video RAM and the 16 KiB scratchpad.
+namespace bpsp
+
+pub const RAM_BASE: u32 = 0x08000000
+pub const RAM_SIZE: u32 = 0x02000000
+const VRAM_OFF: u32 = 0x02000000
+const SPAD_OFF: u32 = 0x02200000
+/// Unmapped accesses land here, so a stray guest pointer cannot trap the emulator.
+const SINK_OFF: u32 = 0x02204000
+
+pub struct Mem {
+    pub b: Vec<u8>
+    /// The last unmapped address the guest touched, 0 if none.
+    pub fault: u32
+}
+
+pub fn Mem.new() -> Mem {
+    Mem { b: Vec.filled(SINK_OFF.to_u64() + 64, 0u8), fault: 0 }
+}
+
+/// Where guest address `a` lives in `b`. The top bits select cached, uncached and kernel mirrors.
+@overflow(wrap)
+@inline
+pub fn mem_at(a: u32) -> u32 {
+    let p = a & 0x1fffffff
+    if p - RAM_BASE < RAM_SIZE { p - RAM_BASE } else { mem_at_slow(p) }
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn mem_at_slow(p: u32) -> u32 {
+    if p >= 0x04000000 && p < 0x04800000 { return VRAM_OFF + (p & 0x1fffff) }
+    if p >= 0x00010000 && p < 0x00014000 { return SPAD_OFF + (p & 0x3fff) }
+    SINK_OFF
+}
+
+pub fn Mem.ok(_m: Mem, a: u32) -> bool { mem_at(a) < SINK_OFF }
+
+@inline
+pub fn Mem.r8(m: Mem, a: u32) -> u32 { m.b[mem_at(a).to_u64()].to_u32() }
+@inline
+pub fn Mem.r16(m: Mem, a: u32) -> u32 { std.bytes.load_u16_le(m.b, mem_at(a & 0xfffffffe).to_u64()).to_u32() }
+@inline
+pub fn Mem.r32(m: Mem, a: u32) -> u32 { std.bytes.load_u32_le(m.b, mem_at(a & 0xfffffffc).to_u64()) }
+@inline
+pub fn Mem.rf(m: Mem, a: u32) -> f32 { std.f32.from_bits(m.r32(a)) }
+pub fn Mem.r64(m: Mem, a: u32) -> u64 { m.r32(a).to_u64() | (m.r32(a.wrapping_add(4)).to_u64() << 32) }
+@inline
+pub fn Mem.w8(mut m: Mem, a: u32, v: u32) {
+    let i = mem_at(a)
+    if i < SINK_OFF { m.b[i.to_u64()] = v.to_u8() } else { m.fault = a }
+}
+@inline
+pub fn Mem.w16(mut m: Mem, a: u32, v: u32) {
+    let i = mem_at(a & 0xfffffffe)
+    if i < SINK_OFF { std.bytes.store_u16_le(mut m.b.items, i.to_u64(), v.to_u16()) } else { m.fault = a }
+}
+@inline
+pub fn Mem.w32(mut m: Mem, a: u32, v: u32) {
+    let i = mem_at(a & 0xfffffffc)
+    if i < SINK_OFF { std.bytes.store_u32_le(mut m.b.items, i.to_u64(), v) } else { m.fault = a }
+}
+pub fn Mem.w64(mut m: Mem, a: u32, v: u64) {
+    m.w32(a, v.to_u32())
+    m.w32(a.wrapping_add(4), (v >> 32).to_u32())
+}
+
+/// The mapped part of `[a, a + n)`: never runs past the region `a` is in.
+@overflow(wrap)
+priv fn span(a: u32, n: u32) -> (u64, u64) {
+    let i = mem_at(a)
+    let end = if i < VRAM_OFF { VRAM_OFF } else if i < SPAD_OFF { SPAD_OFF } else if i < SINK_OFF { SINK_OFF } else { i }
+    let len = if n > end - i { end - i } else { n }
+    (i.to_u64(), (i + len).to_u64())
+}
+
+pub fn Mem.bytes(m: Mem, a: u32, n: u32) -> [u8] {
+    let (lo, hi) = span(a, n)
+    m.b[lo..hi]
+}
+
+pub fn Mem.write(mut m: Mem, a: u32, data: [u8]) {
+    let n = std.num.min(data.len(), 0x7fffffffu64)
+    let (lo, hi) = span(a, n.to_u32())
+    let _ = std.slice.copy_bytes(mut m.b.items.slice_mut(lo, hi), data[0..hi - lo])
+}
+
+pub fn Mem.fill(mut m: Mem, a: u32, v: u8, n: u32) {
+    let (lo, hi) = span(a, n)
+    std.slice.fill(mut m.b.items.slice_mut(lo, hi), v)
+}
+
+/// `memmove` between guest addresses.
+pub fn Mem.move_bytes(mut m: Mem, dst: u32, src: u32, n: u32) {
+    let (s, se) = span(src, n)
+    let (d, de) = span(dst, n)
+    let len = std.num.min(se - s, de - d)
+    let all = m.b.len()
+    std.slice.copy_within(mut m.b.items.slice_mut(0, all), d, s, len)
+}
+
+/// The NUL-terminated string at `a`, at most `max` bytes; bytes that are not UTF-8 are replaced.
+pub fn Mem.cstr(m: Mem, a: u32, max: u32) -> str {
+    let s = m.bytes(a, max)
+    let n = 0u64
+    while n < s.len() && s[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(s[0..n])
+}
+
+/// Writes `s` into a fixed field of `n` bytes, always NUL-terminated.
+pub fn Mem.put_str(mut m: Mem, a: u32, s: str, n: u32) {
+    m.fill(a, 0, n)
+    let b: [u8] = s
+    m.write(a, b[0..std.num.min(b.len(), (n - 1).to_u64())])
+}
