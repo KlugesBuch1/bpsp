@@ -1,0 +1,146 @@
+/// Sound output: eight PCM channels and the SRC channel, mixed to 44.1 kHz stereo.
+namespace bpsp
+
+pub const AUDIO_RATE: u64 = 44100
+
+@derive(Copy)
+pub struct Channel {
+    pub on: bool = false
+    pub samples: u32 = 0
+    pub mono: bool = false
+    pub left: u32 = 0x8000
+    pub right: u32 = 0x8000
+    /// Output frame its queued sound ends at.
+    pub end: u64 = 0
+    /// Source rate; other than 44100 only on the SRC channel.
+    pub rate: u32 = 44100
+}
+
+pub struct Audio {
+    pub ch: [Channel; 9]
+    /// Mixed frames not yet taken by the host, two values each, starting at output frame `at`.
+    pub mix: Vec<i32>
+    pub at: u64
+}
+
+@overflow(wrap)
+pub fn Audio.new() -> Audio { Audio { ch: [Channel {}; 9], mix: [], at: 0 } }
+
+@overflow(wrap)
+pub fn audio_frame(cycles: u64) -> u64 { cycles * AUDIO_RATE / (CLOCK_MHZ * 1000000) }
+@overflow(wrap)
+pub fn audio_cycles(frame: u64) -> u64 { frame * (CLOCK_MHZ * 1000000) / AUDIO_RATE }
+
+/// Queues channel `c`'s next buffer at `buf`, after what it already plays. Returns when it starts.
+@overflow(wrap)
+pub fn Emu.play(mut e: Emu, c: u64, buf: u32, left: u32, right: u32) -> u64 {
+    let now = audio_frame(e.now)
+    let ch = e.audio.ch[c]
+    let start = std.num.max(ch.end, now)
+    let n = if ch.rate == 44100 { ch.samples.to_u64() } else { ch.samples.to_u64() * AUDIO_RATE / ch.rate.to_u64() }
+    e.audio.ch[c].end = start + n
+    // Without a host taking the sound, keep no more than a second.
+    if buf == 0 || start < e.audio.at || start - e.audio.at > AUDIO_RATE { return start }
+    let from = (start - e.audio.at) * 2
+    while e.audio.mix.len() < from + n * 2 { e.audio.mix.push(0) }
+    let step = if ch.mono { 2u32 } else { 4 }
+    for i in 0..n {
+        let src = if ch.rate == 44100 { i } else { i * ch.rate.to_u64() / AUDIO_RATE }
+        let a = buf.wrapping_add(src.to_u32() * step)
+        let l = e.mem.r16(a).to_i16().to_i32()
+        let r = if ch.mono { l } else { e.mem.r16(a.wrapping_add(2)).to_i16().to_i32() }
+        let k = from + i * 2
+        e.audio.mix[k] += l * (std.num.min(left, 0x8000) >> 2).to_i32() / 8192
+        e.audio.mix[k + 1] += r * (std.num.min(right, 0x8000) >> 2).to_i32() / 8192
+    }
+    start
+}
+
+/// Moves the frames due by now into `out`, as many as fit, clipped to 16 bits. Returns how many.
+@overflow(wrap)
+pub fn Emu.take_audio(mut e: Emu, mut out: [i16]) -> u32 {
+    let due = std.num.max(audio_frame(e.now), e.audio.at) - e.audio.at
+    let n = std.num.min(due, out.len() / 2)
+    for i in 0..n * 2 {
+        let v = if i < e.audio.mix.len() { e.audio.mix[i] } else { 0 }
+        out[i] = std.num.clamp(v, -32768, 32767).to_i16()
+    }
+    let used = std.num.min(due * 2, e.audio.mix.len())
+    let left = e.audio.mix.len() - used
+    for i in 0..left { e.audio.mix[i] = e.audio.mix[i + used] }
+    e.audio.mix.truncate(left)
+    e.audio.at += due
+    n.to_u32()
+}
+
+const E_AUDIO_NOT_INIT: u32 = 0x80260001
+const E_AUDIO_BUSY: u32 = 0x80260002
+const E_AUDIO_CHANNEL: u32 = 0x80260003
+const E_AUDIO_NO_CHANNEL: u32 = 0x80260005
+const E_AUDIO_SIZE: u32 = 0x80260006
+const E_AUDIO_FORMAT: u32 = 0x80260007
+const E_AUDIO_NOT_RESERVED: u32 = 0x80260008
+const E_AUDIO_VOLUME: u32 = 0x8026000b
+
+@overflow(wrap)
+pub fn Emu.audio_reserve(mut e: Emu, want: u32, samples: u32, format: u32) -> u32 {
+    let c = want
+    if want.to_i32() < 0 {
+        c = 8
+        for i in 0u32..8 { if !e.audio.ch[(7 - i).to_u64()].on { c = 7 - i; break } }
+        if c == 8 { return E_AUDIO_NO_CHANNEL }
+    }
+    if c >= 8 { return E_AUDIO_CHANNEL }
+    if samples & 63 != 0 || samples == 0 || samples > 0xffc0 { return E_AUDIO_SIZE }
+    if format != 0 && format != 0x10 { return E_AUDIO_FORMAT }
+    if e.audio.ch[c.to_u64()].on { return E_AUDIO_CHANNEL }
+    e.audio.ch[c.to_u64()] = Channel { on: true, samples, mono: format == 0x10 }
+    c
+}
+
+@overflow(wrap)
+pub fn Emu.audio_release(mut e: Emu, c: u32) -> u32 {
+    if c >= 8 { return E_AUDIO_CHANNEL }
+    if !e.audio.ch[c.to_u64()].on { return E_AUDIO_NOT_RESERVED }
+    if e.audio.ch[c.to_u64()].end > audio_frame(e.now) { return E_AUDIO_BUSY }
+    e.audio.ch[c.to_u64()].on = false
+    0
+}
+
+/// `sceAudioOutput*`: a blocking call waits until the channel's previous buffer has played.
+@overflow(wrap)
+pub fn Emu.audio_output(mut e: Emu, c: u32, left: u32, right: u32, buf: u32, block: bool) -> u32 {
+    if left.to_i32() > 0xffff || right.to_i32() > 0xffff { return E_AUDIO_VOLUME }
+    if c >= 9 { return E_AUDIO_CHANNEL }
+    let i = c.to_u64()
+    if !e.audio.ch[i].on { return E_AUDIO_NOT_INIT }
+    if left.to_i32() >= 0 { e.audio.ch[i].left = left }
+    if right.to_i32() >= 0 { e.audio.ch[i].right = right }
+    if !block && e.audio.ch[i].end > audio_frame(e.now) { return E_AUDIO_BUSY }
+    let n = e.audio.ch[i].samples
+    let start = e.play(i, buf, e.audio.ch[i].left, e.audio.ch[i].right)
+    if block && start > audio_frame(e.now) {
+        let no = e.wait_on(Wait { on: .Audio, b: n, until: audio_cycles(start) })
+        if no != 0 { return no }
+    }
+    n
+}
+
+@overflow(wrap)
+pub fn Emu.audio_rest(e: Emu, c: u32) -> u32 {
+    if c >= 9 { return E_AUDIO_CHANNEL }
+    let ch = e.audio.ch[c.to_u64()]
+    if !ch.on { return E_AUDIO_NOT_INIT }
+    let now = audio_frame(e.now)
+    if ch.end > now { (ch.end - now).to_u32() } else { 0 }
+}
+
+/// `sceAudioSRCChReserve`, `sceAudioOutput2Reserve`: the ninth channel, at its own rate.
+@overflow(wrap)
+pub fn Emu.src_reserve(mut e: Emu, samples: u32, rate: u32, channels: u32) -> u32 {
+    if e.audio.ch[8].on { return 0x80268002 }
+    if samples < 17 || samples > 4111 { return E_AUDIO_SIZE }
+    if channels != 2 { return 0x80000003 }
+    e.audio.ch[8] = Channel { on: true, samples, rate: if rate == 0 { 44100 } else { rate } }
+    0
+}
