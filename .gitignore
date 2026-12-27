@@ -1,4 +1,5 @@
 *.exe
 *.ppm
+/bpsp
 /target
 /tests/pspautotests
