@@ -8,7 +8,7 @@ priv const QNAN: u32 = 0x7f800001
 /// Register number of element `i` in the `n`-element vector `reg`.
 @inline
 @overflow(wrap)
-priv fn vidx(reg: u32, i: u32, n: u32) -> u64 {
+pub fn vidx(reg: u32, i: u32, n: u32) -> u64 {
     let start = match n {
         1 => (reg >> 5) & 3
         3 => (reg >> 6) & 1
@@ -191,17 +191,13 @@ priv const CST: [u32; 20] = [
 
 @overflow(wrap)
 @inline(never)
-pub fn vfpu(mut c: Cpu, mut m: Mem, op: u32, at: u32) {
+pub fn vfpu(mut c: Cpu, op: u32, at: u32) {
     let n = ((op >> 7) & 1) + ((op >> 14) & 2) + 1
     let vd = op & 0x7f
     let vs = (op >> 8) & 0x7f
     let vt = (op >> 16) & 0x7f
     let sub = (op >> 23) & 7
     match op >> 26 {
-        0x32 | 0x3a | 0x35 | 0x3d | 0x36 | 0x3e => {
-            memory(mut c, mut m, op)
-            return
-        }
         0x37 => {
             match sub >> 1 {
                 0 => { c.vc[0] = op & 0xfffff; return }
@@ -241,8 +237,9 @@ pub fn vfpu(mut c: Cpu, mut m: Mem, op: u32, at: u32) {
     c.vc[2] = 0
 }
 
+/// The unit's loads and stores.
 @overflow(wrap)
-priv fn memory(mut c: Cpu, mut m: Mem, op: u32) {
+pub fn memory(mut c: Cpu, mut m: Mem, op: u32) {
     let a = c.g(op >> 21) + (op & 0xfffc).to_i16().to_i32().to_u32()
     let one = ((op >> 16) & 31) | ((op & 3) << 5)
     let four = ((op >> 16) & 31) | ((op & 1) << 5)
