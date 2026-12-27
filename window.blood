@@ -130,7 +130,7 @@ pub fn choose_file() -> str needs { User32 } {
 priv fn keep<T>(_v: T) {}
 
 /// Runs `e` in a window until the program ends or the user closes it. `save` runs about once a second and at the end.
-pub fn play(mut e: Emu, title: str, dir: str) needs { User32, std.sys.Fs, std.sys.Stdio } {
+pub fn play(mut e: Emu, title: str, dir: str) needs { User32, Exec, std.sys.Fs, std.sys.Stdio } {
     if !(std.os.target() is .Windows) { return }
     let _ = User32.dpi_aware()
     let _ = User32.timer(1)

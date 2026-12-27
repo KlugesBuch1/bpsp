@@ -320,8 +320,15 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> {
         }
         0x52df196c => e.mem.cstr(a0, 0x100000).len().to_u32() // strlen
         0x79d1c3fa | 0xb435dec5 | 0x3ee30821 // sceKernelDcacheWritebackAll, sceKernelDcacheWritebackInvalidateAll, sceKernelDcacheWritebackRange
-        | 0x34b9fa9e | 0xbfa98062 | 0x920f104a // sceKernelDcacheWritebackInvalidateRange, sceKernelDcacheInvalidateRange, sceKernelIcacheInvalidateAll
-        | 0xc2df770e | 0xd8779ac6 => 0 // sceKernelIcacheInvalidateRange, sceKernelIcacheClearAll
+        | 0x34b9fa9e | 0xbfa98062 => 0 // sceKernelDcacheWritebackInvalidateRange, sceKernelDcacheInvalidateRange
+        0x920f104a | 0xd8779ac6 => { // sceKernelIcacheInvalidateAll, sceKernelIcacheClearAll
+            e.jit.forget_all()
+            0
+        }
+        0xc2df770e => { // sceKernelIcacheInvalidateRange
+            e.jit.forget(a0, a1)
+            0
+        }
         0xe860e75e => { // sceKernelUtilsMt19937Init
             // The 624-word state lives in guest memory after its index.
             let x = a1

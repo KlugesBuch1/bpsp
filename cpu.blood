@@ -2,6 +2,7 @@
 /// and a vector unit (`vfpu.blood`). An interpreter; branch delay slots fall out of `pc`/`npc`.
 namespace bpsp
 
+@repr(C, u32)
 @derive(Copy, Eq)
 pub enum Stop {
     None
@@ -11,6 +12,8 @@ pub enum Stop {
     Fault { pc: u32, op: u32 }
 }
 
+/// `jit.blood` knows where each field lies.
+@repr(C)
 @derive(Copy)
 pub struct Cpu {
     pub r: [u32; 32]
@@ -175,7 +178,7 @@ priv fn step(mut c: Cpu, mut m: Mem) {
 
 @inline
 @overflow(wrap)
-priv fn special(mut c: Cpu, op: u32, at: u32) {
+pub fn special(mut c: Cpu, op: u32, at: u32) {
     let s = c.g(op >> 21)
     let t = c.g(op >> 16)
     let rd = op >> 11
@@ -282,7 +285,7 @@ priv fn special2(mut c: Cpu, op: u32, at: u32) {
 }
 
 @overflow(wrap)
-priv fn special3(mut c: Cpu, op: u32, at: u32) {
+pub fn special3(mut c: Cpu, op: u32, at: u32) {
     let s = c.g(op >> 21)
     let t = c.g(op >> 16)
     let pos = (op >> 6) & 31
@@ -319,7 +322,7 @@ priv fn to_word(v: f32, mode: u32) -> u32 {
 
 @inline
 @overflow(wrap)
-priv fn cop1(mut c: Cpu, op: u32, at: u32) {
+pub fn cop1(mut c: Cpu, op: u32, at: u32) {
     let ft = op >> 16
     let fs = op >> 11
     let fd = op >> 6

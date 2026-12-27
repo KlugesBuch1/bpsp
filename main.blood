@@ -15,9 +15,11 @@ const HOME: str = "ms0:/PSP/GAME/bpsp"
 /// More than this next to an EBOOT.PBP is not a program's folder.
 const MAX_FOLDER: u64 = 536870912
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } { provide { User32 } { run(std.os.args()) } }
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { std.Unsafe } { provide { User32, Exec } { run(std.os.args()) } }
+}
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, User32 } {
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, User32, Exec } {
     let path = ""
     let shot = ""
     let root = ""

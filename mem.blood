@@ -3,10 +3,10 @@ namespace bpsp
 
 pub const RAM_BASE: u32 = 0x08000000
 pub const RAM_SIZE: u32 = 0x02000000
-const VRAM_OFF: u32 = 0x02000000
-const SPAD_OFF: u32 = 0x02200000
+pub const VRAM_OFF: u32 = 0x02000000
+pub const SPAD_OFF: u32 = 0x02200000
 /// Unmapped accesses land here, so a stray guest pointer cannot trap the emulator.
-const SINK_OFF: u32 = 0x02204000
+pub const SINK_OFF: u32 = 0x02204000
 
 pub struct Mem {
     pub b: Vec<u8>

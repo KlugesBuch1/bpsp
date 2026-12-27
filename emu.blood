@@ -173,6 +173,7 @@ pub struct Emu {
     pub dispatch_off: bool = false
     pub in_intr: bool = false
     pub intr_cpu: Cpu
+    pub jit: Jit
     pub intr_uid: u32 = 0
     pub pending: Vec<Interrupt> = []
     pub sub_intrs: Vec<SubIntr> = []
@@ -202,7 +203,7 @@ pub struct Emu {
 
 @overflow(wrap)
 pub fn Emu.new() -> Emu {
-    let e = Emu { cpu: Cpu.new(), mem: Mem.new(), ge: Ge.new(), io: Io.new(), audio: Audio.new(), intr_cpu: Cpu.new(), display_mode: (0, 480, 272), stick: (128, 128) }
+    let e = Emu { cpu: Cpu.new(), mem: Mem.new(), jit: Jit.new(), ge: Ge.new(), io: Io.new(), audio: Audio.new(), intr_cpu: Cpu.new(), display_mode: (0, 480, 272), stick: (128, 128) }
     // Where guest functions the kernel calls return to: `syscall` with a code no import can have.
     e.mem.w32(RET_THREAD, sys_op(SYS_THREAD_RET))
     e.mem.w32(RET_CALLBACK, sys_op(SYS_CALLBACK_RET))
@@ -675,7 +676,7 @@ priv fn Emu.events(mut e: Emu) {
 
 /// Runs the machine until `until` cycles, or until the program exits.
 @overflow(wrap)
-pub fn Emu.run_until(mut e: Emu, until: u64) {
+pub fn Emu.run_until(mut e: Emu, until: u64) needs { Exec } {
     while e.now < until && !e.exited {
         e.events()
         e.enter_interrupt()
@@ -689,7 +690,7 @@ pub fn Emu.run_until(mut e: Emu, until: u64) {
             continue
         }
         let budget = if end > e.now { std.num.min(end - e.now, 1000000) } else { 100 }
-        let ran = e.cpu.run(mut e.mem, budget.to_u32())
+        let ran = e.jit.run(mut e.cpu, mut e.mem, budget.to_u32())
         e.now += ran.to_u64()
         if e.cur != 0 && !e.in_intr {
             let me = e.me()
@@ -708,7 +709,7 @@ pub fn Emu.run_until(mut e: Emu, until: u64) {
 
 /// Runs to the next vblank.
 @overflow(wrap)
-pub fn Emu.run_frame(mut e: Emu) {
+pub fn Emu.run_frame(mut e: Emu) needs { Exec } {
     let v = e.next_vblank
     e.run_until(v)
     e.events()

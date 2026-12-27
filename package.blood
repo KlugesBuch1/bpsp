@@ -9,6 +9,7 @@ Package {
             "TranslateMessage", "DispatchMessageW", "GetAsyncKeyState", "GetForegroundWindow", "LoadCursorW", "GetClientRect",
             "AdjustWindowRect", "GetDC", "ReleaseDC", "SetProcessDPIAware", "MessageBoxW", "GetStockObject", "SetStretchBltMode",
             "StretchDIBits", "PatBlt", "GetOpenFileNameW", "XInputGetState", "timeBeginPeriod", "Sleep", "waveOut*", "memcpy", "memmove",
+            "VirtualProtect", "mprotect", "bpsp_one", "@indirect",
         ]
         windows: Link { libs: ["user32", "gdi32", "comdlg32", "winmm", "xinput"] }
     }
