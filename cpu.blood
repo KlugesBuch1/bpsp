@@ -1,0 +1,380 @@
+/// The Allegrex: a little-endian MIPS II core with some MIPS32R2 and Sony instructions, an FPU
+/// and a vector unit (`vfpu.blood`). An interpreter; branch delay slots fall out of `pc`/`npc`.
+namespace bpsp
+
+@derive(Copy, Eq)
+pub enum Stop {
+    None
+    /// `syscall code`: `pc` already points past it.
+    Syscall { code: u32 }
+    /// `break`, or an instruction that does not exist, at `pc`.
+    Fault { pc: u32, op: u32 }
+}
+
+@derive(Copy)
+pub struct Cpu {
+    pub r: [u32; 32]
+    pub f: [u32; 32]
+    pub v: [u32; 128]
+    /// VFPU control: prefixes S, T, D, then CC at 3 and the random state from 8.
+    pub vc: [u32; 16]
+    pub hi: u32
+    pub lo: u32
+    pub pc: u32
+    pub npc: u32
+    pub fcr31: u32
+    pub ll: bool
+    pub stop: Stop
+}
+
+pub fn Cpu.new() -> Cpu {
+    let c = Cpu {
+        r: [0; 32], f: [0; 32], v: [0; 128], vc: [0; 16], hi: 0, lo: 0, pc: 0, npc: 4,
+        fcr31: 0x00000e00, ll: false, stop: .None,
+    }
+    for i in 0..32 { c.f[i] = 0x7f800001 }
+    for i in 0..128 { c.v[i] = 0x7f800001 }
+    c.vc[0] = 0xe4
+    c.vc[1] = 0xe4
+    c.vc[3] = 0x3f
+    for i in 8u64..16 { c.vc[i] = 0x3f800000 }
+    c.vc[8] = 0x3f800001
+    c.vc[9] = 0x3f800002
+    c.vc[10] = 0x3f800004
+    c.vc[11] = 0x3f800008
+    c
+}
+
+@inline
+@overflow(wrap)
+pub fn Cpu.jump(mut c: Cpu, to: u32) {
+    c.pc = to
+    c.npc = to + 4
+}
+
+@inline
+pub fn Cpu.g(c: Cpu, i: u32) -> u32 { c.r[(i & 31).to_u64()] }
+@inline
+priv fn set(mut c: Cpu, i: u32, v: u32) {
+    c.r[(i & 31).to_u64()] = v
+    c.r[0] = 0
+}
+@inline
+pub fn Cpu.ff(c: Cpu, i: u32) -> f32 { std.f32.from_bits(c.f[(i & 31).to_u64()]) }
+/// Writes a float result; the hardware only ever produces the one quiet NaN.
+@inline
+priv fn setf(mut c: Cpu, i: u32, v: f32) {
+    c.f[(i & 31).to_u64()] = if v.is_nan() { 0x7fc00000 } else { v.to_bits() }
+}
+
+@inline
+priv fn sext16(v: u32) -> u32 { v.to_i16().to_i32().to_u32() }
+
+/// Runs up to `budget` instructions, stopping early at a syscall or fault. Returns how many ran.
+@overflow(wrap)
+pub fn Cpu.run(mut c: Cpu, mut m: Mem, budget: u32) -> u32 {
+    let n = 0u32
+    while n < budget {
+        step(mut c, mut m)
+        n += 1
+        if c.stop != .None { break }
+    }
+    n
+}
+
+@inline
+@overflow(wrap)
+priv fn branch(mut c: Cpu, op: u32, at: u32, taken: bool) {
+    if taken { c.npc = at + 4 + (sext16(op) << 2) }
+}
+
+/// Branch-likely: a branch not taken also skips its delay slot.
+@inline
+@overflow(wrap)
+priv fn likely(mut c: Cpu, op: u32, at: u32, taken: bool) {
+    if taken { c.npc = at + 4 + (sext16(op) << 2) } else { c.jump(at + 8) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn step(mut c: Cpu, mut m: Mem) {
+    let at = c.pc
+    let op = m.r32(at)
+    c.pc = c.npc
+    c.npc += 4
+    let rs = op >> 21
+    let rt = op >> 16
+    let a = c.g(rs) + sext16(op)
+    match op >> 26 {
+        0x00 => special(mut c, op, at)
+        0x01 => regimm(mut c, op, at)
+        0x02 => c.npc = (at & 0xf0000000) | ((op & 0x3ffffff) << 2)
+        0x03 => {
+            set(mut c, 31, at + 8)
+            c.npc = (at & 0xf0000000) | ((op & 0x3ffffff) << 2)
+        }
+        0x04 => branch(mut c, op, at, c.g(rs) == c.g(rt))
+        0x05 => branch(mut c, op, at, c.g(rs) != c.g(rt))
+        0x06 => branch(mut c, op, at, c.g(rs).to_i32() <= 0)
+        0x07 => branch(mut c, op, at, c.g(rs).to_i32() > 0)
+        0x08 | 0x09 => set(mut c, rt, a)
+        0x0a => set(mut c, rt, if c.g(rs).to_i32() < sext16(op).to_i32() { 1 } else { 0 })
+        0x0b => set(mut c, rt, if c.g(rs) < sext16(op) { 1 } else { 0 })
+        0x0c => set(mut c, rt, c.g(rs) & (op & 0xffff))
+        0x0d => set(mut c, rt, c.g(rs) | (op & 0xffff))
+        0x0e => set(mut c, rt, c.g(rs) ^ (op & 0xffff))
+        0x0f => set(mut c, rt, op << 16)
+        0x11 => cop1(mut c, op, at)
+        0x12 => cop2(mut c, op, at)
+        0x14 => likely(mut c, op, at, c.g(rs) == c.g(rt))
+        0x15 => likely(mut c, op, at, c.g(rs) != c.g(rt))
+        0x16 => likely(mut c, op, at, c.g(rs).to_i32() <= 0)
+        0x17 => likely(mut c, op, at, c.g(rs).to_i32() > 0)
+        0x1c => special2(mut c, op, at)
+        0x1f => special3(mut c, op, at)
+        0x20 => set(mut c, rt, m.r8(a).to_i8().to_i32().to_u32())
+        0x21 => set(mut c, rt, sext16(m.r16(a)))
+        0x22 => { // lwl
+            let sh = (a & 3) * 8
+            set(mut c, rt, (c.g(rt) & (0x00ffffff >> sh)) | (m.r32(a) << (24 - sh)))
+        }
+        0x23 => set(mut c, rt, m.r32(a))
+        0x24 => set(mut c, rt, m.r8(a))
+        0x25 => set(mut c, rt, m.r16(a))
+        0x26 => { // lwr
+            let sh = (a & 3) * 8
+            set(mut c, rt, (c.g(rt) & (0xffffff00 << (24 - sh))) | (m.r32(a) >> sh))
+        }
+        0x28 => m.w8(a, c.g(rt))
+        0x29 => m.w16(a, c.g(rt))
+        0x2a => { // swl
+            let sh = (a & 3) * 8
+            m.w32(a, (m.r32(a) & (0xffffff00 << sh)) | (c.g(rt) >> (24 - sh)))
+        }
+        0x2b => m.w32(a, c.g(rt))
+        0x2e => { // swr
+            let sh = (a & 3) * 8
+            m.w32(a, (m.r32(a) & (0x00ffffff >> (24 - sh))) | (c.g(rt) << sh))
+        }
+        0x2f => {} // cache
+        0x30 => { // ll
+            set(mut c, rt, m.r32(a))
+            c.ll = true
+        }
+        0x31 => c.f[(rt & 31).to_u64()] = m.r32(a)
+        0x38 => { // sc
+            if c.ll { m.w32(a, c.g(rt)) }
+            set(mut c, rt, if c.ll { 1 } else { 0 })
+        }
+        0x39 => m.w32(a, c.f[(rt & 31).to_u64()])
+        0x18 | 0x19 | 0x1b | 0x32 | 0x34 | 0x35 | 0x36 | 0x37 | 0x3a | 0x3c | 0x3d | 0x3e | 0x3f =>
+            vfpu(mut c, mut m, op, at)
+        _ => c.stop = .Fault { pc: at, op }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn special(mut c: Cpu, op: u32, at: u32) {
+    let s = c.g(op >> 21)
+    let t = c.g(op >> 16)
+    let rd = op >> 11
+    let sa = (op >> 6) & 31
+    match op & 63 {
+        0x00 => set(mut c, rd, t << sa)
+        0x02 => set(mut c, rd, if (op >> 21) & 1 == 1 { t.rotate_right(sa) } else { t >> sa })
+        0x03 => set(mut c, rd, (t.to_i32() >> sa.to_i32()).to_u32())
+        0x04 => set(mut c, rd, t << (s & 31))
+        0x06 => set(mut c, rd, if (op >> 6) & 1 == 1 { t.rotate_right(s & 31) } else { t >> (s & 31) })
+        0x07 => set(mut c, rd, (t.to_i32() >> (s & 31).to_i32()).to_u32())
+        0x08 => c.npc = s
+        0x09 => {
+            set(mut c, rd, at + 8)
+            c.npc = s
+        }
+        0x0a => if t == 0 { set(mut c, rd, s) }
+        0x0b => if t != 0 { set(mut c, rd, s) }
+        0x0c => c.stop = .Syscall { code: (op >> 6) & 0xfffff }
+        0x0f => {} // sync
+        0x10 => set(mut c, rd, c.hi)
+        0x11 => c.hi = s
+        0x12 => set(mut c, rd, c.lo)
+        0x13 => c.lo = s
+        0x16 => set(mut c, rd, s.leading_zeros())
+        0x17 => set(mut c, rd, (~s).leading_zeros())
+        0x18 => set_hilo(mut c, (s.to_i32().to_i64() * t.to_i32().to_i64()).to_u64())
+        0x19 => set_hilo(mut c, s.to_u64() * t.to_u64())
+        0x1a => {
+            if t == 0 {
+                c.lo = if s.to_i32() < 0 { 1 } else { 0xffffffff }
+                c.hi = s
+            } else if s == 0x80000000 && t == 0xffffffff {
+                c.lo = s
+                c.hi = 0
+            } else {
+                c.lo = (s.to_i32() / t.to_i32()).to_u32()
+                c.hi = (s.to_i32() % t.to_i32()).to_u32()
+            }
+        }
+        0x1b => {
+            if t == 0 {
+                c.lo = if s <= 0xffff { 0xffff } else { 0xffffffff }
+                c.hi = s
+            } else {
+                c.lo = s / t
+                c.hi = s % t
+            }
+        }
+        0x1c => set_hilo(mut c, hilo(c) + (s.to_i32().to_i64() * t.to_i32().to_i64()).to_u64())
+        0x1d => set_hilo(mut c, hilo(c) + s.to_u64() * t.to_u64())
+        0x20 | 0x21 => set(mut c, rd, s + t)
+        0x22 | 0x23 => set(mut c, rd, s - t)
+        0x24 => set(mut c, rd, s & t)
+        0x25 => set(mut c, rd, s | t)
+        0x26 => set(mut c, rd, s ^ t)
+        0x27 => set(mut c, rd, ~(s | t))
+        0x2a => set(mut c, rd, if s.to_i32() < t.to_i32() { 1 } else { 0 })
+        0x2b => set(mut c, rd, if s < t { 1 } else { 0 })
+        0x2c => set(mut c, rd, if s.to_i32() > t.to_i32() { s } else { t })
+        0x2d => set(mut c, rd, if s.to_i32() < t.to_i32() { s } else { t })
+        0x2e => set_hilo(mut c, hilo(c) - (s.to_i32().to_i64() * t.to_i32().to_i64()).to_u64())
+        0x2f => set_hilo(mut c, hilo(c) - s.to_u64() * t.to_u64())
+        _ => c.stop = .Fault { pc: at, op }
+    }
+}
+
+@inline
+priv fn hilo(c: Cpu) -> u64 { (c.hi.to_u64() << 32) | c.lo.to_u64() }
+@inline
+priv fn set_hilo(mut c: Cpu, v: u64) {
+    c.lo = v.to_u32()
+    c.hi = (v >> 32).to_u32()
+}
+
+@overflow(wrap)
+priv fn regimm(mut c: Cpu, op: u32, at: u32) {
+    let s = c.g(op >> 21).to_i32()
+    let kind = (op >> 16) & 31
+    if kind & 0x10 != 0 { set(mut c, 31, at + 8) }
+    match kind & 0xf {
+        0 => branch(mut c, op, at, s < 0)
+        1 => branch(mut c, op, at, s >= 0)
+        2 => likely(mut c, op, at, s < 0)
+        3 => likely(mut c, op, at, s >= 0)
+        _ => c.stop = .Fault { pc: at, op }
+    }
+}
+
+priv fn special2(mut c: Cpu, op: u32, at: u32) {
+    match op & 63 {
+        0x00 => {} // halt
+        0x24 => set(mut c, op >> 16, 0) // mfic
+        0x26 => {} // mtic
+        _ => c.stop = .Fault { pc: at, op }
+    }
+}
+
+@overflow(wrap)
+priv fn special3(mut c: Cpu, op: u32, at: u32) {
+    let s = c.g(op >> 21)
+    let t = c.g(op >> 16)
+    let pos = (op >> 6) & 31
+    let size = (op >> 11) & 31
+    match op & 63 {
+        0x00 => set(mut c, op >> 16, (s >> pos) & (0xffffffff >> (31 - size))) // ext
+        0x04 => { // ins, from bit `pos` to `size`
+            let mask = if size < pos { 0 } else { (0xffffffff >> (31 - (size - pos))) << pos }
+            set(mut c, op >> 16, (t & ~mask) | ((s << pos) & mask))
+        }
+        0x20 => match pos {
+            0x02 => set(mut c, op >> 11, ((t & 0x00ff00ff) << 8) | ((t >> 8) & 0x00ff00ff)) // wsbh
+            0x03 => set(mut c, op >> 11, t.swap_bytes()) // wsbw
+            0x10 => set(mut c, op >> 11, t.to_i8().to_i32().to_u32()) // seb
+            0x14 => set(mut c, op >> 11, t.reverse_bits()) // bitrev
+            0x18 => set(mut c, op >> 11, sext16(t)) // seh
+            _ => c.stop = .Fault { pc: at, op }
+        }
+        _ => c.stop = .Fault { pc: at, op }
+    }
+}
+
+/// A float as an integer: NaN and positive overflow give the largest one.
+priv fn to_word(v: f32, mode: u32) -> u32 {
+    if v.is_nan() { return 0x7fffffff }
+    let r = match mode & 3 {
+        0 => v.round_ties_even()
+        1 => v.trunc()
+        2 => v.ceil()
+        _ => v.floor()
+    }
+    r.to_i32().to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn cop1(mut c: Cpu, op: u32, at: u32) {
+    let ft = op >> 16
+    let fs = op >> 11
+    let fd = op >> 6
+    match (op >> 21) & 31 {
+        0x00 => set(mut c, ft, c.f[(fs & 31).to_u64()])
+        0x02 => set(mut c, ft, match fs & 31 {
+            0 => 0x3351
+            31 => c.fcr31
+            _ => 0
+        })
+        0x04 => c.f[(fs & 31).to_u64()] = c.g(ft)
+        0x06 => if fs & 31 == 31 { c.fcr31 = c.g(ft) & 0x0181ffff }
+        0x08 => {
+            let cond = (c.fcr31 >> 23) & 1 == (op >> 16) & 1
+            if (op >> 17) & 1 == 1 { likely(mut c, op, at, cond) } else { branch(mut c, op, at, cond) }
+        }
+        0x10 => fpu_s(mut c, op, at)
+        0x14 => {
+            if op & 63 == 0x20 {
+                setf(mut c, fd, c.f[(fs & 31).to_u64()].to_i32().to_f32())
+            } else {
+                c.stop = .Fault { pc: at, op }
+            }
+        }
+        _ => c.stop = .Fault { pc: at, op }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn fpu_s(mut c: Cpu, op: u32, at: u32) {
+    let fd = op >> 6
+    let s = c.ff(op >> 11)
+    let t = c.ff(op >> 16)
+    let di = (fd & 31).to_u64()
+    match op & 63 {
+        0x00 => setf(mut c, fd, flush(c, s + t))
+        0x01 => setf(mut c, fd, flush(c, s - t))
+        0x02 => setf(mut c, fd, flush(c, s * t))
+        0x03 => setf(mut c, fd, flush(c, s / t))
+        0x04 => setf(mut c, fd, s.sqrt())
+        0x05 => c.f[di] = s.to_bits() & 0x7fffffff
+        0x06 => c.f[di] = s.to_bits()
+        0x07 => c.f[di] = s.to_bits() ^ 0x80000000
+        0x0c => c.f[di] = to_word(s, 0)
+        0x0d => c.f[di] = to_word(s, 1)
+        0x0e => c.f[di] = to_word(s, 2)
+        0x0f => c.f[di] = to_word(s, 3)
+        0x24 => c.f[di] = to_word(s, c.fcr31)
+        0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35 | 0x36 | 0x37 | 0x38 | 0x39 | 0x3a | 0x3b | 0x3c | 0x3d | 0x3e | 0x3f => {
+            let nan = s.is_nan() || t.is_nan()
+            let hit = (op & 1 != 0 && nan) || (op & 2 != 0 && s == t) || (op & 4 != 0 && s < t)
+            c.fcr31 = if hit { c.fcr31 | 0x00800000 } else { c.fcr31 & 0xff7fffff }
+        }
+        _ => c.stop = .Fault { pc: at, op }
+    }
+}
+
+/// FCR31 bit 24 makes subnormal results zero.
+@inline
+priv fn flush(c: Cpu, v: f32) -> f32 {
+    if c.fcr31 & 0x01000000 != 0 && v.to_bits() & 0x7f800000 == 0 {
+        std.f32.from_bits(v.to_bits() & 0x80000000)
+    } else { v }
+}
