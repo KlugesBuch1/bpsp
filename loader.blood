@@ -1,0 +1,325 @@
+/// Loading programs: PBP archives and ELF or PRX modules, their relocations, imports and exports.
+namespace bpsp
+
+pub enum LoadError {
+    /// Retail programs are encrypted with Sony's keys, which this emulator does not have.
+    Encrypted
+    NotAProgram
+    Damaged { what: str }
+    NoMemory
+}
+
+@overflow(wrap)
+pub fn LoadError.text(x: LoadError) -> str {
+    match x {
+        .Encrypted => "This program is encrypted. bpsp runs homebrew and other unencrypted programs only."
+        .NotAProgram => "This is not a PSP program. Open an EBOOT.PBP, ELF or PRX file."
+        .Damaged { what } => "This program is damaged: $what."
+        .NoMemory => "This program does not fit in the PSP's memory."
+    }
+}
+
+@overflow(wrap)
+priv fn u16_at(d: [u8], at: u64) -> u32 { if at + 2 <= d.len() { std.bytes.load_u16_le(d, at).to_u32() } else { 0 } }
+@overflow(wrap)
+priv fn u32_at(d: [u8], at: u64) -> u32 { if at + 4 <= d.len() { std.bytes.load_u32_le(d, at) } else { 0 } }
+
+/// Starts the program in `data`, a file at `path` on the PSP's file system.
+@overflow(wrap)
+pub fn Emu.boot(mut e: Emu, path: str, data: [u8]) fails { LoadError } {
+    let m = e.load_module(data)?
+    let entry = e.modules[m].entry
+    e.cpu.r[28] = e.modules[m].gp
+    let full = e.io.resolve(path)
+    let cut = full.len()
+    while cut > 0 && full.byte(cut - 1) != '/' { cut -= 1 }
+    e.io.cwd = if part(full, 0, cut).ends_with(":/") { part(full, 0, cut) } else { part(full, 0, std.num.max(cut, 1) - 1) }
+    let uid = e.thread_create("root", entry, 0x20, 0x40000, 0x80000000)
+    let .Some(i) = e.find(uid) else { fail LoadError.NoMemory }
+    // The program's own path is its only argument.
+    e.mem.put_str(0x08000200, full, 256)
+    e.thread_start(i, std.num.min(full.len().to_u32() + 1, 256), 0x08000200)
+}
+
+/// Loads a module and answers its index in `modules`.
+@overflow(wrap)
+pub fn Emu.load_module(mut e: Emu, file: [u8]) -> u64 fails { LoadError } {
+    let d = file
+    if u32_at(d, 0) == 0x50425000 { // "\0PBP": the program is the seventh part
+        let from = u32_at(d, 0x20).to_u64()
+        let to = u32_at(d, 0x24).to_u64()
+        if from >= to || to > d.len() { fail LoadError.Damaged { what: "its PBP header points outside the file" } }
+        d = file[from..to]
+    }
+    if u32_at(d, 0) == 0x5053507e { fail LoadError.Encrypted } // "~PSP"
+    if u32_at(d, 0) != 0x464c457f { fail LoadError.NotAProgram } // "\x7fELF"
+    if d.len() < 52 || u16_at(d, 18) != 8 || d[4] != 1 || d[5] != 1 { fail LoadError.NotAProgram }
+    let relocatable = u16_at(d, 16) != 2
+    let phoff = u32_at(d, 28).to_u64()
+    let phnum = u16_at(d, 44).to_u64()
+    if phnum == 0 || phoff + phnum * 32 > d.len() { fail LoadError.Damaged { what: "its segments are missing" } }
+
+    let lo: u32 = 0xffffffff
+    let hi: u32 = 0
+    for i in 0..phnum {
+        let p = phoff + i * 32
+        if u32_at(d, p) != 1 { continue }
+        lo = std.num.min(lo, u32_at(d, p + 8))
+        hi = std.num.max(hi, u32_at(d, p + 8) + u32_at(d, p + 20))
+    }
+    if hi <= lo || hi - lo > 0x01800000 { fail LoadError.Damaged { what: "its segments make no sense" } }
+
+    let uid = e.uid()
+    let base = 0u32
+    if relocatable {
+        // The first module sits where the firmware puts it.
+        let at = if e.modules.is_empty() { e.alloc("module", 2, hi, 0x08804000, uid) } else { e.alloc("module", 0, hi, 0, uid) }
+        let .Some(a) = at else { fail LoadError.NoMemory }
+        base = a
+    } else {
+        if !e.mem.ok(lo) || !e.mem.ok(hi - 1) { fail LoadError.Damaged { what: "it loads outside memory" } }
+        if e.alloc("module", 2, hi - (lo & 0xffffff00), lo & 0x1fffff00, uid) is .None { fail LoadError.NoMemory }
+    }
+
+    let segs: Vec<u32> = []
+    let info = 0u32
+    for i in 0..phnum {
+        let p = phoff + i * 32
+        if u32_at(d, p) != 1 { segs.push(base); continue }
+        let off = u32_at(d, p + 4)
+        let to = base + u32_at(d, p + 8)
+        let n = u32_at(d, p + 16)
+        if off.to_u64() + n.to_u64() > d.len() { fail LoadError.Damaged { what: "a segment is cut short" } }
+        e.mem.fill(to, 0, u32_at(d, p + 20))
+        e.mem.write(to, d[off.to_u64()..off.to_u64() + n.to_u64()])
+        // The first segment's physical address is the file offset of the module information.
+        if info == 0 { info = to + (u32_at(d, p + 12) & 0x7fffffff) - off }
+        segs.push(to)
+    }
+
+    if relocatable {
+        let shoff = u32_at(d, 32).to_u64()
+        let shnum = if shoff == 0 { 0 } else { u16_at(d, 48).to_u64() }
+        for i in 0..shnum {
+            let s = shoff + i * 40
+            if u32_at(d, s + 4) != 0x700000a0 { continue }
+            let off = u32_at(d, s + 16).to_u64()
+            let n = u32_at(d, s + 20).to_u64()
+            if off + n > d.len() { fail LoadError.Damaged { what: "its relocations are cut short" } }
+            e.relocate(d[off..off + n], segs)
+        }
+        for i in 0..phnum {
+            let p = phoff + i * 32
+            let kind = u32_at(d, p)
+            let off = u32_at(d, p + 4).to_u64()
+            let n = u32_at(d, p + 16).to_u64()
+            if off + n > d.len() { continue }
+            if kind == 0x700000a0 && shnum == 0 { e.relocate(d[off..off + n], segs) }
+            if kind == 0x700000a1 { e.relocate_packed(d[off..off + n], segs) }
+        }
+    }
+
+    let gp = e.mem.r32(info + 32)
+    let entry = u32_at(d, 24)
+    let m = Module {
+        uid, name: e.mem.cstr(info + 4, 28), entry: if entry == 0xffffffff { 0 } else { base + entry },
+        stop: 0, gp, base: if relocatable { base } else { lo }, size: hi - (if relocatable { 0 } else { lo }),
+    }
+    e.link_exports(mut m, e.mem.r32(info + 36), e.mem.r32(info + 40))
+    e.link_imports(e.mem.r32(info + 44), e.mem.r32(info + 48))
+    e.modules.push(move m)
+    e.modules.len() - 1
+}
+
+priv fn seg_of(segs: Vec<u32>, i: u32) -> u32 { if i.to_u64() < segs.len() { segs[i.to_u64()] } else { 0 } }
+
+/// Applies `Elf32_Rel` entries whose `r_info` names the segments the place and the value are in.
+@overflow(wrap)
+priv fn Emu.relocate(mut e: Emu, rel: [u8], segs: Vec<u32>) {
+    let n = rel.len() / 8
+    for i in 0..n {
+        let inf = u32_at(rel, i * 8 + 4)
+        let at = u32_at(rel, i * 8) + seg_of(segs, (inf >> 8) & 0xff)
+        let add = seg_of(segs, (inf >> 16) & 0xff)
+        let w = e.mem.r32(at)
+        match inf & 0xff {
+            2 => e.mem.w32(at, w + add)
+            4 => e.mem.w32(at, (w & 0xfc000000) | (((w & 0x03ffffff) + (add >> 2)) & 0x03ffffff))
+            5 => {
+                // The low half is in the next LO16 entry; its sign carries into this one.
+                let low = 0u32
+                for j in i + 1..n {
+                    let q = u32_at(rel, j * 8 + 4)
+                    if q & 0xff == 6 {
+                        low = e.mem.r32(u32_at(rel, j * 8) + seg_of(segs, (q >> 8) & 0xff)).to_i16().to_i32().to_u32()
+                        // It may already be relocated, if an earlier HI16 shares it.
+                        break
+                    }
+                    if q & 0xff != 5 { break }
+                }
+                let v = (w << 16) + low + add
+                e.mem.w32(at, (w & 0xffff0000) | ((v + 0x8000) >> 16))
+            }
+            6 => e.mem.w32(at, (w & 0xffff0000) | ((w + add) & 0xffff))
+            _ => {}
+        }
+    }
+}
+
+/// The compact relocations of newer firmware tools: a stream of commands, each choosing a flag
+/// entry (how the place and value are coded) and a relocation type.
+@overflow(wrap)
+priv fn Emu.relocate_packed(mut e: Emu, r: [u8], segs: Vec<u32>) {
+    if r.len() < 8 { return }
+    let flag_bits = r[2].to_u32()
+    let type_bits = r[3].to_u32()
+    let flags = 4u64
+    let types = flags + r[4].to_u64()
+    let pos = types + (if types < r.len() { r[types].to_u64() } else { return })
+    let seg_bits = 1u32
+    while (1u64 << seg_bits) < segs.len() { seg_bits += 1 }
+    let at = 0u32
+    let place = 0u32
+    let low = 0u32
+    while pos + 2 <= r.len() {
+        let cmd = u16_at(r, pos)
+        pos += 2
+        let f = (cmd << (16 - flag_bits)) & 0xffff
+        let flag = r[std.num.min(flags + (f >> (16 - flag_bits)).to_u64(), r.len() - 1)].to_u32()
+        if flag & 1 == 0 {
+            place = ((cmd << (16 - seg_bits - flag_bits)) & 0xffff) >> (16 - seg_bits)
+            if flag & 6 == 0 { at = cmd >> (seg_bits + flag_bits) } else if flag & 6 == 4 {
+                at = u32_at(r, pos)
+                pos += 4
+            }
+            continue
+        }
+        let val = ((cmd << (16 - type_bits - seg_bits - flag_bits)) & 0xffff) >> (16 - seg_bits)
+        let ty = r[std.num.min(types + (((cmd << (16 - type_bits - flag_bits)) & 0xffff) >> (16 - type_bits)).to_u64(), r.len() - 1)].to_u32()
+        let _ = val
+        let rest = cmd.to_i16().to_i32() >> (type_bits + seg_bits + flag_bits).to_i32()
+        match flag & 6 {
+            0 => at += rest.to_u32()
+            2 => {
+                at += (rest << 16).to_u32() | u16_at(r, pos)
+                pos += 2
+            }
+            _ => {
+                at = u32_at(r, pos)
+                pos += 4
+            }
+        }
+        match flag & 0x38 {
+            0x00 => low = 0
+            0x10 => {
+                low = u16_at(r, pos).to_i16().to_i32().to_u32()
+                pos += 2
+            }
+            _ => {}
+        }
+        if place.to_u64() >= segs.len() || val.to_u64() >= segs.len() { continue }
+        let p = at + segs[place.to_u64()]
+        let add = segs[val.to_u64()]
+        let w = e.mem.r32(p)
+        match ty {
+            2 => e.mem.w32(p, w + add)
+            3 | 6 | 7 => {
+                let t = ((w & 0x03ffffff) + (add >> 2)) & 0x03ffffff
+                e.mem.w32(p, if ty == 6 { 0x08000000 | t } else if ty == 7 { 0x0c000000 | t } else { (w & 0xfc000000) | t })
+            }
+            4 => e.mem.w32(p, (w & 0xffff0000) | (((w << 16) + low + add + 0x8000) >> 16))
+            1 | 5 => e.mem.w32(p, (w & 0xffff0000) | ((w + add) & 0xffff))
+            _ => {}
+        }
+    }
+}
+
+const NID_MODULE_STOP: u32 = 0xcee8593c
+
+/// Reads the export tables and gives earlier modules' stubs that wanted them the real address.
+@overflow(wrap)
+priv fn Emu.link_exports(mut e: Emu, mut m: Module, from: u32, to: u32) {
+    let at = from
+    while at < to {
+        let words = e.mem.r8(at + 8)
+        let vars = e.mem.r8(at + 9)
+        let funcs = e.mem.r16(at + 10)
+        let table = e.mem.r32(at + 12)
+        for i in 0..funcs {
+            let nid = e.mem.r32(table + i * 4)
+            let addr = e.mem.r32(table + (funcs + vars + i) * 4)
+            if e.mem.r32(at) == 0 {
+                if nid == NID_MODULE_STOP { m.stop = addr }
+            } else { e.exports.push((nid, addr)) }
+        }
+        if words == 0 { break }
+        at += words * 4
+    }
+}
+
+/// Points each import stub at another module's function, or at a system call.
+@overflow(wrap)
+priv fn Emu.link_imports(mut e: Emu, from: u32, to: u32) {
+    let at = from
+    while at < to {
+        let lib = e.mem.cstr(e.mem.r32(at), 64)
+        let words = e.mem.r8(at + 8)
+        let funcs = e.mem.r16(at + 10)
+        let nids = e.mem.r32(at + 12)
+        let stubs = e.mem.r32(at + 16)
+        for i in 0..funcs {
+            let nid = e.mem.r32(nids + i * 4)
+            let stub = stubs + i * 8
+            let found: Option<u32> = .None
+            for x in e.exports { if x.0 == nid { found = .Some(x.1) } }
+            if found is .Some(a) {
+                e.mem.w32(stub, 0x08000000 | ((a >> 2) & 0x03ffffff)) // j
+                e.mem.w32(stub + 4, 0)
+            } else {
+                e.imports.push((lib.clone(), nid))
+                e.mem.w32(stub, 0x03e00008) // jr $ra
+                e.mem.w32(stub + 4, sys_op((e.imports.len() - 1).to_u32()))
+            }
+        }
+        if words == 0 { break }
+        at += words * 4
+    }
+}
+
+@overflow(wrap)
+pub fn Emu.sys_load_module(mut e: Emu) -> u32 {
+    let path = e.mem.cstr(e.a(0), 1023)
+    let full = e.io.resolve(path)
+    let .Some(f) = e.io.find(full) else { return 0x80010002 }
+    let data = e.io.files[f].data.clone()
+    let r = try { Option<u64>.Some(e.load_module(data)?) } catch { _ => Option<u64>.None }
+    if r is .Some(m) { return e.modules[m].uid }
+    e.warn("Could not load the module $path")
+    0x80020148
+}
+
+/// Runs the module's entry on its own thread while the caller waits.
+@overflow(wrap)
+pub fn Emu.sys_start_module(mut e: Emu) -> Option<u32> {
+    let uid = e.a(0)
+    let (len, arg) = (e.a(1), e.a(2))
+    let (entry, gp) = (0u32, 0u32)
+    let found = false
+    for m in e.modules { if m.uid == uid { entry = m.entry; gp = m.gp; found = true } }
+    if !found { return .Some(0x8002012e) }
+    if entry == 0 { return .Some(uid) }
+    let id = e.thread_create("SceModmgrStart", entry, 0x20, 0x40000, 0x80000000)
+    let .Some(i) = e.find(id) else { return .Some(E_NO_MEMORY) }
+    e.threads[i].gp = gp
+    e.thread_start(i, len, arg)
+    e.threads[i].cpu.r[31] = RET_MODULE
+    .Some(e.wait_on(Wait { on: .ThreadEnd, id }))
+}
+
+@overflow(wrap)
+pub fn Emu.sys_unload_module(mut e: Emu) -> u32 {
+    let uid = e.a(0)
+    if !e.free_named(uid) { return 0x8002012e }
+    e.modules.retain { m => m.uid != uid }
+    0
+}

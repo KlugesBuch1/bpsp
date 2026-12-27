@@ -1,0 +1,877 @@
+/// The system calls: import NIDs (the first four bytes of the SHA-1 of a function's name) to code.
+namespace bpsp
+
+/// Runs import `index`. `.None` leaves the result registers alone.
+@inline(never)
+@overflow(wrap)
+pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> {
+    let a0 = e.a(0)
+    let a1 = e.a(1)
+    let a2 = e.a(2)
+    let a3 = e.a(3)
+    let t0 = e.a(4)
+    let t1 = e.a(5)
+    let r: u32 = match nid {
+        // Threads.
+        0x446d8de6 => e.sys_thread_create() // sceKernelCreateThread
+        0xf475845d => e.sys_thread_start() // sceKernelStartThread
+        0xaa73c935 | 0x532a522e => { // sceKernelExitThread, _sceKernelExitThread
+            e.sys_thread_exit(false)
+            return .None
+        }
+        0x809ce29b => { // sceKernelExitDeleteThread
+            e.sys_thread_exit(true)
+            return .None
+        }
+        0x616403ba => e.sys_thread_terminate(false) // sceKernelTerminateThread
+        0x383f7bcc => e.sys_thread_terminate(true) // sceKernelTerminateDeleteThread
+        0x9fa03cd3 => e.sys_thread_delete() // sceKernelDeleteThread
+        0x9ace131e => e.sys_thread_sleep(false) // sceKernelSleepThread
+        0x82826f70 => e.sys_thread_sleep(true) // sceKernelSleepThreadCB
+        0xd59ead2f => e.sys_thread_wakeup() // sceKernelWakeupThread
+        0xfccfad26 => e.sys_thread_cancel_wakeup() // sceKernelCancelWakeupThread
+        0x9944f31f => e.sys_thread_suspend() // sceKernelSuspendThread
+        0x75156e8f => e.sys_thread_resume() // sceKernelResumeThread
+        0x2c34e053 => e.sys_thread_release() // sceKernelReleaseWaitThread
+        0x278c0df5 => e.sys_thread_wait_end(false) // sceKernelWaitThreadEnd
+        0x840e8133 => e.sys_thread_wait_end(true) // sceKernelWaitThreadEndCB
+        0xceadeb47 => e.sys_delay(a0.to_u64(), false) // sceKernelDelayThread
+        0x68da9e36 => e.sys_delay(a0.to_u64(), true) // sceKernelDelayThreadCB
+        0xbd123d9e => e.sys_delay(e.mem.r64(a0), false) // sceKernelDelaySysClockThread
+        0x1181e963 => e.sys_delay(e.mem.r64(a0), true) // sceKernelDelaySysClockThreadCB
+        0x293b45b8 => if e.in_intr { 0xffffffff } else { e.cur } // sceKernelGetThreadId
+        0x94aa61ee => e.threads[e.me()].prio // sceKernelGetThreadCurrentPriority
+        0x71bc9871 => e.sys_thread_priority() // sceKernelChangeThreadPriority
+        0xea748e31 => { // sceKernelChangeCurrentThreadAttr
+            let me = e.me()
+            e.threads[me].attr = (e.threads[me].attr & ~a0) | a1
+            0
+        }
+        0x912354a7 => e.sys_rotate() // sceKernelRotateThreadReadyQueue
+        0x3b183e26 => e.sys_thread_exit_status() // sceKernelGetThreadExitStatus
+        0x17c1684e => e.sys_thread_refer() // sceKernelReferThreadStatus
+        0xffc36a14 => e.sys_thread_run_status() // sceKernelReferThreadRunStatus
+        0x52089ca1 => e.sys_stack_free() // sceKernelGetThreadStackFreeSize
+        0xd13bde95 => e.sys_check_stack() // sceKernelCheckThreadStack
+        0x94416130 => e.sys_id_list() // sceKernelGetThreadmanIdList
+        0x57cf62dd => e.sys_id_type() // sceKernelGetThreadmanIdType
+        0x3ad58b8c => { // sceKernelSuspendDispatchThread
+            if e.intr_off { E_CPUDI } else {
+                let was: u32 = if e.dispatch_off { 0 } else { 1 }
+                e.dispatch_off = true
+                was
+            }
+        }
+        0x27e22ec2 => { // sceKernelResumeDispatchThread
+            if e.intr_off { E_CPUDI } else {
+                e.dispatch_off = a0 == 0
+                0
+            }
+        }
+        0x627e6f3a => 0 // sceKernelReferSystemStatus
+
+        // Semaphores, event flags, mutexes.
+        0xd6da4ba1 => e.sema_create() // sceKernelCreateSema
+        0x28b6489c => e.delete(a0, .Sema) // sceKernelDeleteSema
+        0x3f53e640 => e.sema_signal() // sceKernelSignalSema
+        0x4e3a1105 => e.sema_wait(false) // sceKernelWaitSema
+        0x6d212bac => e.sema_wait(true) // sceKernelWaitSemaCB
+        0x58b1f937 => e.sema_poll() // sceKernelPollSema
+        0x8ffdf9a2 => e.sema_cancel() // sceKernelCancelSema
+        0xbc6febc5 => e.sema_refer() // sceKernelReferSemaStatus
+        0x55c20a00 => e.flag_create() // sceKernelCreateEventFlag
+        0xef9e4c70 => e.delete(a0, .Flag) // sceKernelDeleteEventFlag
+        0x1fb15a32 => e.flag_set(true) // sceKernelSetEventFlag
+        0x812346e4 => e.flag_set(false) // sceKernelClearEventFlag
+        0x402fcf22 => e.flag_wait(false, false) // sceKernelWaitEventFlag
+        0x328c546a => e.flag_wait(true, false) // sceKernelWaitEventFlagCB
+        0x30fd48f0 => e.flag_wait(false, true) // sceKernelPollEventFlag
+        0xcd203292 => e.flag_cancel() // sceKernelCancelEventFlag
+        0xa66b0120 => e.flag_refer() // sceKernelReferEventFlagStatus
+        0xb7d098c6 => e.mutex_create() // sceKernelCreateMutex
+        0xf8170fbe => e.delete(a0, .Mutex) // sceKernelDeleteMutex
+        0xb011b11f => e.mutex_lock(false, true) // sceKernelLockMutex
+        0x5bf4dd27 => e.mutex_lock(true, true) // sceKernelLockMutexCB
+        0x0ddcd2c9 => e.mutex_lock(false, false) // sceKernelTryLockMutex
+        0x6b30100f => e.mutex_unlock() // sceKernelUnlockMutex
+        0x87d9223c => e.mutex_cancel() // sceKernelCancelMutex
+        0xa9c2cb9a => e.mutex_refer() // sceKernelReferMutexStatus
+        0x19cff145 => e.lw_create() // sceKernelCreateLwMutex
+        0x60107536 => e.lw_delete() // sceKernelDeleteLwMutex
+        0xbea46419 => e.lw_lock(false, true, 0) // sceKernelLockLwMutex
+        0x1fc64e09 => e.lw_lock(true, true, 0) // sceKernelLockLwMutexCB
+        0xdc692ee3 => e.lw_lock(false, false, 0x800201c4) // sceKernelTryLockLwMutex
+        0x37431849 => e.lw_lock(false, false, 0x800201cb) // sceKernelTryLockLwMutex_600
+        0x15b6446b => e.lw_unlock() // sceKernelUnlockLwMutex
+        0xc1734599 => e.lw_refer(e.mem.r32(a0 + 16)) // sceKernelReferLwMutexStatus
+        0x4c145944 => e.lw_refer(a0) // sceKernelReferLwMutexStatusByID
+
+        // Mailboxes, message pipes, pools.
+        0x8125221d => e.mbx_create() // sceKernelCreateMbx
+        0x86255ada => e.delete(a0, .Mbx) // sceKernelDeleteMbx
+        0xe9b3061e => e.mbx_send() // sceKernelSendMbx
+        0x18260574 => e.mbx_receive(false, false) // sceKernelReceiveMbx
+        0xf3986382 => e.mbx_receive(true, false) // sceKernelReceiveMbxCB
+        0x0d81716a => e.mbx_receive(false, true) // sceKernelPollMbx
+        0x87d4dd36 => e.cancel_waits(.Mbx) // sceKernelCancelReceiveMbx
+        0xa8e8c846 => e.mbx_refer() // sceKernelReferMbxStatus
+        0x7c0dc2a0 => e.pipe_create() // sceKernelCreateMsgPipe
+        0xf0b7da1c => e.delete(a0, .Pipe) // sceKernelDeleteMsgPipe
+        0x876dbfad => e.pipe_transfer(true, false, true) // sceKernelSendMsgPipe
+        0x7c41f2c2 => e.pipe_transfer(true, true, true) // sceKernelSendMsgPipeCB
+        0x884c9f90 => e.pipe_transfer(true, false, false) // sceKernelTrySendMsgPipe
+        0x74829b76 => e.pipe_transfer(false, false, true) // sceKernelReceiveMsgPipe
+        0xfbfa697d => e.pipe_transfer(false, true, true) // sceKernelReceiveMsgPipeCB
+        0xdf52098f => e.pipe_transfer(false, false, false) // sceKernelTryReceiveMsgPipe
+        0x349b864d => e.pipe_cancel() // sceKernelCancelMsgPipe
+        0x33be4024 => e.pipe_refer() // sceKernelReferMsgPipeStatus
+        0xc07bb470 => e.fpl_create() // sceKernelCreateFpl
+        0xed1410e0 => e.delete(a0, .Fpl) // sceKernelDeleteFpl
+        0xd979e9bf => e.fpl_take(false, true) // sceKernelAllocateFpl
+        0xe7282cb6 => e.fpl_take(true, true) // sceKernelAllocateFplCB
+        0x623ae665 => e.fpl_take(false, false) // sceKernelTryAllocateFpl
+        0xf6414a71 => e.fpl_free() // sceKernelFreeFpl
+        0xa8aa591f => e.cancel_waits(.Fpl) // sceKernelCancelFpl
+        0xd8199e4c => e.fpl_refer() // sceKernelReferFplStatus
+        0x56c039b5 => e.vpl_create() // sceKernelCreateVpl
+        0x89b3d48c => e.delete(a0, .Vpl) // sceKernelDeleteVpl
+        0xbed27435 => e.vpl_take(false, true) // sceKernelAllocateVpl
+        0xec0a693f => e.vpl_take(true, true) // sceKernelAllocateVplCB
+        0xaf36d708 => e.vpl_take(false, false) // sceKernelTryAllocateVpl
+        0xb736e9ff => e.vpl_free() // sceKernelFreeVpl
+        0x1d371b8a => e.cancel_waits(.Vpl) // sceKernelCancelVpl
+        0x39810265 => e.vpl_refer() // sceKernelReferVplStatus
+
+        // Callbacks, alarms, virtual timers.
+        0xe81caf8f => e.callback_create() // sceKernelCreateCallback
+        0xedba5844 => e.delete(a0, .Callback) // sceKernelDeleteCallback
+        0xc11ba8c4 => if e.notify(a0, a1) { 0 } else { unknown(.Callback) } // sceKernelNotifyCallback
+        0xba4051d6 => { // sceKernelCancelCallback
+            let .Some(k) = e.obj(a0, .Callback) else { return .Some(unknown(.Callback)) }
+            e.objs[k].count = 0
+            e.objs[k].arg = 0
+            0
+        }
+        0x2a3d44ff => if e.obj(a0, .Callback) is .Some(k) { e.objs[k].count } else { unknown(.Callback) } // sceKernelGetCallbackCount
+        0x730ed8bc => e.callback_refer() // sceKernelReferCallbackStatus
+        0x349d6d6c => { // sceKernelCheckCallback
+            // The answer has to be in place before the callback saves the registers.
+            e.cpu.r[2] = 1
+            if e.check_callback() { return .None }
+            0
+        }
+        0x6652b8ca => e.alarm_set(a0.to_u64(), a1, a2) // sceKernelSetAlarm
+        0xb2c25152 => e.alarm_set(e.mem.r64(a0), a1, a2) // sceKernelSetSysClockAlarm
+        0x7e65b999 => e.delete(a0, .Alarm) // sceKernelCancelAlarm
+        0xdaa3f564 => e.alarm_refer() // sceKernelReferAlarmStatus
+        0x20fff560 => e.vtimer_create() // sceKernelCreateVTimer
+        0x328f9e52 => e.delete(a0, .VTimer) // sceKernelDeleteVTimer
+        0xc68d9437 => e.vtimer_run(true) // sceKernelStartVTimer
+        0xd0aeee87 => e.vtimer_run(false) // sceKernelStopVTimer
+        0xd8b299ae => e.vtimer_handler(if a1 == 0 { NEVER } else { e.mem.r64(a1) }, a2, a3) // sceKernelSetVTimerHandler
+        0x53b00e9a => e.vtimer_handler(e.a(2).to_u64() | (a3.to_u64() << 32), t0, t1) // sceKernelSetVTimerHandlerWide
+        0xd2d615ef => e.vtimer_handler(NEVER, 0, 0) // sceKernelCancelVTimerHandler
+        0x5f32beaa => e.vtimer_refer() // sceKernelReferVTimerStatus
+        0x034a921f | 0xb3a59970 => { // sceKernelGetVTimerTime, sceKernelGetVTimerBase
+            let .Some(k) = e.obj(a0, .VTimer) else { return .Some(unknown(.VTimer)) }
+            e.mem.w64(a1, if nid == 0xb3a59970 { e.objs[k].base } else { e.vtimer_now(k) }) // sceKernelGetVTimerBase
+            0
+        }
+        0xc0b3ffd2 | 0xb7c18b77 => { // sceKernelGetVTimerTimeWide, sceKernelGetVTimerBaseWide
+            let .Some(k) = e.obj(a0, .VTimer) else { return e.wide(NEVER) }
+            return e.wide(if nid == 0xb7c18b77 { e.objs[k].base } else { e.vtimer_now(k) }) // sceKernelGetVTimerBaseWide
+        }
+        0x542ad630 => { // sceKernelSetVTimerTime
+            let .Some(k) = e.obj(a0, .VTimer) else { return .Some(unknown(.VTimer)) }
+            let was = e.vtimer_set(k, e.mem.r64(a1))
+            e.mem.w64(a1, was)
+            0
+        }
+        0xfb6425c3 => { // sceKernelSetVTimerTimeWide
+            let .Some(k) = e.obj(a0, .VTimer) else { return e.wide(NEVER) }
+            let was = e.vtimer_set(k, a2.to_u64() | (a3.to_u64() << 32))
+            return e.wide(was)
+        }
+        0x0c106e53 => e.add(Obj { uid: 0, kind: .Handler, name: e.name_arg(a0), attr: 0 }) // sceKernelRegisterThreadEventHandler
+        0x72f3c145 => e.delete(a0, .Handler) // sceKernelReleaseThreadEventHandler
+
+        // Clocks.
+        0x369ed59d => e.micros().to_u32() // sceKernelGetSystemTimeLow
+        0x82bc5777 => return e.wide(e.micros()) // sceKernelGetSystemTimeWide
+        0xdb738f35 => { // sceKernelGetSystemTime
+            e.mem.w64(a0, e.micros())
+            0
+        }
+        0x110dec9a => { // sceKernelUSec2SysClock
+            e.mem.w64(a1, a0.to_u64())
+            0
+        }
+        0xc8cd158c => return e.wide(a0.to_u64()) // sceKernelUSec2SysClockWide
+        0xba6b92e2 => { // sceKernelSysClock2USec
+            let t = e.mem.r64(a0)
+            if a1 != 0 { e.mem.w32(a1, (t / 1000000).to_u32()) }
+            if a2 != 0 { e.mem.w32(a2, (t % 1000000).to_u32()) }
+            0
+        }
+        0xe1619d7c => { // sceKernelSysClock2USecWide
+            let t = a0.to_u64() | (a1.to_u64() << 32)
+            if a2 != 0 { e.mem.w32(a2, (t / 1000000).to_u32()) }
+            if a3 != 0 { e.mem.w32(a3, (t % 1000000).to_u32()) }
+            0
+        }
+        0x27cc57f0 => { // sceKernelLibcTime
+            let t = (e.unix_micros() / 1000000).to_u32()
+            if a0 != 0 { e.mem.w32(a0, t) }
+            t
+        }
+        0x91e4f6a7 => e.micros().to_u32() // sceKernelLibcClock
+        0x71ec4271 => { // sceKernelLibcGettimeofday
+            let t = e.unix_micros()
+            if a0 != 0 {
+                e.mem.w32(a0, (t / 1000000).to_u32())
+                e.mem.w32(a0 + 4, (t % 1000000).to_u32())
+            }
+            0
+        }
+
+        // Interrupts.
+        0x092968f4 => { // sceKernelCpuSuspendIntr
+            let was: u32 = if e.intr_off { 0 } else { 1 }
+            e.intr_off = true
+            was
+        }
+        0x5f10d406 | 0x3b84732d => { // sceKernelCpuResumeIntr, sceKernelCpuResumeIntrWithSync
+            e.intr_off = a0 == 0
+            0
+        }
+        0xb55249d2 => if e.intr_off { 0 } else { 1 } // sceKernelIsCpuIntrEnable
+        0x47a0b729 => if a0 == 0 { 1 } else { 0 } // sceKernelIsCpuIntrSuspended
+        0xca04a2b9 => { // sceKernelRegisterSubIntrHandler
+            if a0 >= 67 || a1 >= 32 { return .Some(0x80020065) }
+            if e.sub_intrs.any({ s => s.line == a0 && s.no == a1 }) { return .Some(0x80020067) }
+            e.sub_intrs.push(SubIntr { line: a0, no: a1, entry: a2, arg: a3, on: false })
+            0
+        }
+        0xd61e6961 => { // sceKernelReleaseSubIntrHandler
+            if a0 >= 67 || a1 >= 32 { return .Some(0x80020065) }
+            let n = e.sub_intrs.len()
+            e.sub_intrs.retain { s => s.line != a0 || s.no != a1 }
+            if e.sub_intrs.len() == n { 0x80020068 } else { 0 }
+        }
+        0xfb8e22ec | 0x8a389411 => { // sceKernelEnableSubIntr, sceKernelDisableSubIntr
+            if a0 >= 67 || a1 >= 32 { return .Some(0x80020065) }
+            for i in 0..e.sub_intrs.len() {
+                if e.sub_intrs[i].line == a0 && e.sub_intrs[i].no == a1 { e.sub_intrs[i].on = nid == 0xfb8e22ec } // sceKernelEnableSubIntr
+            }
+            0
+        }
+
+        // Memory.
+        0x237dbd4f => { // sceKernelAllocPartitionMemory
+            if a1 == 0 { return .Some(0x80020001) }
+            if a0 < 1 || a0 > 9 || a0 == 7 { return .Some(0x800200d6) }
+            if a0 != 2 && a0 != 6 { return .Some(0x800200d1) }
+            if a2 > 4 { return .Some(0x800200d8) }
+            if a2 >= 3 && (t0 == 0 || t0 & (t0 - 1) != 0) { return .Some(0x800200e4) }
+            let uid = e.uid()
+            let name = e.name_arg(a1)
+            if e.alloc(name, a2, a3, t0, uid) is .None { 0x800200d9 } else { uid }
+        }
+        0xb6d61d02 => if e.free_named(a0) { 0 } else { 0x800200cb } // sceKernelFreePartitionMemory
+        0x9d9a5ba1 => { // sceKernelGetBlockHeadAddr
+            for b in e.blocks { if b.uid == a0 { return .Some(b.addr) } }
+            0x800200cb
+        }
+        0xa291f107 => e.free_memory().0 // sceKernelMaxFreeMemSize
+        0xf919f628 => e.free_memory().1 // sceKernelTotalFreeMemSize
+        0x3fc9ae6a => 0x06060110 // sceKernelDevkitVersion
+        0x7591c7db | 0x342061e5 | 0x315ad3a0 // sceKernelSetCompiledSdkVersion, sceKernelSetCompiledSdkVersion370, sceKernelSetCompiledSdkVersion380_390
+        | 0xebd5c3e6 | 0x057e7380 | 0x91de343c // sceKernelSetCompiledSdkVersion395, sceKernelSetCompiledSdkVersion401_402, sceKernelSetCompiledSdkVersion500_505
+        | 0x7893f79a | 0x35669d4c | 0x1b4217bc // sceKernelSetCompiledSdkVersion507, sceKernelSetCompiledSdkVersion600_602, sceKernelSetCompiledSdkVersion603_605
+        | 0x358ca1bb | 0xf77d77cb => { // sceKernelSetCompiledSdkVersion606, sceKernelSetCompilerVersion
+            e.sdk_version = a0
+            0
+        }
+        0xfc114573 => e.sdk_version // sceKernelGetCompiledSdkVersion
+        0x13a5abef | 0x84f370bc | 0x982de0de => { // sceKernelPrintf, Kprintf, sceKernelDebugPrintf
+            let s = e.format(a0, 1)
+            e.out.push_str(s)
+            0
+        }
+        0x3e0271d3 | 0xa14f40b2 | 0x23c31ffe | 0xfa97a599 => { // sceKernelVolatileMemLock, sceKernelVolatileMemTryLock, scePowerVolatileMemLock, scePowerVolatileMemTryLock
+            if a1 != 0 { e.mem.w32(a1, 0x08400000) }
+            if a2 != 0 { e.mem.w32(a2, 0x00400000) }
+            0
+        }
+        0xa569e425 | 0xb3edd801 | 0xeadb1bd7 | 0x3aee7261 | 0x090ccb3f => 0 // sceKernelVolatileMemUnlock, scePowerVolatileMemUnlock, sceKernelPowerLock, sceKernelPowerUnlock, sceKernelPowerTick
+        0xa089eca4 | 0x10f3bb61 => { // sceKernelMemset, memset
+            e.mem.fill(a0, a1.to_u8(), a2)
+            a0
+        }
+        0x1839852a | 0xab7592ff | 0xa48d2592 => { // sceKernelMemcpy, memcpy, memmove
+            e.mem.move_bytes(a0, a1, a2)
+            a0
+        }
+        0x617f3fe6 | 0xd97f94d8 => { // sceDmacMemcpy, sceDmacTryMemcpy
+            if a2 == 0 { return .Some(0x80000104) }
+            if !e.mem.ok(a0) || !e.mem.ok(a1) { return .Some(0x80000103) }
+            e.mem.move_bytes(a0, a1, a2)
+            0
+        }
+        0x52df196c => e.mem.cstr(a0, 0x100000).len().to_u32() // strlen
+        0x79d1c3fa | 0xb435dec5 | 0x3ee30821 // sceKernelDcacheWritebackAll, sceKernelDcacheWritebackInvalidateAll, sceKernelDcacheWritebackRange
+        | 0x34b9fa9e | 0xbfa98062 | 0x920f104a // sceKernelDcacheWritebackInvalidateRange, sceKernelDcacheInvalidateRange, sceKernelIcacheInvalidateAll
+        | 0xc2df770e | 0xd8779ac6 => 0 // sceKernelIcacheInvalidateRange, sceKernelIcacheClearAll
+        0xe860e75e => { // sceKernelUtilsMt19937Init
+            // The 624-word state lives in guest memory after its index.
+            let x = a1
+            e.mem.w32(a0, 0)
+            for i in 0u32..624 {
+                e.mem.w32(a0 + 4 + i * 4, x)
+                x = 1812433253 * (x ^ (x >> 30)) + i + 1
+            }
+            0
+        }
+        0x06fb8a63 => { // sceKernelUtilsMt19937UInt
+            let i = e.mem.r32(a0) % 624
+            let y = (e.mem.r32(a0 + 4 + i * 4) & 0x80000000) | (e.mem.r32(a0 + 4 + ((i + 1) % 624) * 4) & 0x7fffffff)
+            let v = e.mem.r32(a0 + 4 + ((i + 397) % 624) * 4) ^ (y >> 1) ^ (if y & 1 == 1 { 0x9908b0df } else { 0 })
+            e.mem.w32(a0 + 4 + i * 4, v)
+            e.mem.w32(a0, (i + 1) % 624)
+            v = v ^ (v >> 11)
+            v = v ^ ((v << 7) & 0x9d2c5680)
+            v = v ^ ((v << 15) & 0xefc60000)
+            v ^ (v >> 18)
+        }
+
+        // Modules and the program's end.
+        0x05572a5f | 0x2ac9954b => { // sceKernelExitGame, sceKernelExitGameWithStatus
+            e.exited = true
+            return .None
+        }
+        0xd675ebb8 | 0xcc1d3699 | 0x8f2df740 => { // sceKernelSelfStopUnloadModule, sceKernelStopUnloadSelfModule, sceKernelStopUnloadSelfModuleWithStatus
+            e.exited = true
+            return .None
+        }
+        0xbd2f1094 => { // sceKernelLoadExec
+            let path = e.mem.cstr(a0, 255)
+            e.warn("The program asked to start $path")
+            e.exited = true
+            return .None
+        }
+        0x4ac57943 => 0 // sceKernelRegisterExitCallback
+        0x977de386 => e.sys_load_module() // sceKernelLoadModule
+        0x50f0c1ec => return e.sys_start_module() // sceKernelStartModule
+        0xd1ff982a => 0 // sceKernelStopModule
+        0x2e0911aa => e.sys_unload_module() // sceKernelUnloadModule
+        0xd8b73127 | 0xf0a26395 => { // sceKernelGetModuleIdByAddress, sceKernelGetModuleId
+            let at = if nid == 0xf0a26395 { e.cpu.r[31] } else { a0 } // sceKernelGetModuleId
+            for m in e.modules { if at >= m.base && at < m.base + m.size { return .Some(m.uid) } }
+            0x8002012e
+        }
+
+        // Standard streams and files.
+        0x172d316e => 0 // sceKernelStdin
+        0xa6bab2e9 => 1 // sceKernelStdout
+        0xf78ba90a => 2 // sceKernelStderr
+        0x109f50bc => { // sceIoOpen
+            let p = e.mem.cstr(a0, 1023)
+            e.io.open_file(p, a1)
+        }
+        0x810c4bc3 => e.io.close(a0) // sceIoClose
+        0x6a638d83 => e.io_read(a0, a1, a2) // sceIoRead
+        0x42ec03ac => e.io_write(a0, a1, a2) // sceIoWrite
+        0x27eb27b8 => return e.wide(e.io_seek(a0, (a2.to_u64() | (a3.to_u64() << 32)).to_i64(), t0)) // sceIoLseek
+        0x68963324 => e.io_seek(a0, a1.to_i32().to_i64(), a2).to_u32() // sceIoLseek32
+        0x89aa9906 => { // sceIoOpenAsync
+            let p = e.mem.cstr(a0, 1023)
+            let fd = e.io.open_file(p, a1)
+            if fd.to_i32() < 0 {
+                // The failure shows up when the program waits for the open.
+                let bad = e.io.next_fd
+                e.io.next_fd += 1
+                e.io.open.push(Open { fd: bad, path: "", at: 0, flags: 0xffffffff, list: .None, pending: .None })
+                let _ = e.io_async(bad, fd.to_i32().to_i64().to_u64())
+                bad
+            } else {
+                let _ = e.io_async(fd, fd.to_u64())
+                fd
+            }
+        }
+        0xff5940b6 => { // sceIoCloseAsync
+            let .Some(h) = e.io.handle(a0) else { return .Some(0x80020323) }
+            e.io.open[h].flags = 0xffffffff
+            e.io_async(a0, 0)
+        }
+        0xa0b5a7c2 => { // sceIoReadAsync
+            let n = e.io_read(a0, a1, a2)
+            e.io_async(a0, n.to_i32().to_i64().to_u64())
+        }
+        0x0facab19 => { // sceIoWriteAsync
+            let n = e.io_write(a0, a1, a2)
+            e.io_async(a0, n.to_i32().to_i64().to_u64())
+        }
+        0x71b19e77 => { // sceIoLseekAsync
+            let n = e.io_seek(a0, (a2.to_u64() | (a3.to_u64() << 32)).to_i64(), t0)
+            e.io_async(a0, n)
+        }
+        0x1b385d8f => { // sceIoLseek32Async
+            let n = e.io_seek(a0, a1.to_i32().to_i64(), a2)
+            e.io_async(a0, n)
+        }
+        0xe23eec33 | 0x35dbd746 | 0x3251ea56 | 0xcb05f8d6 => { // sceIoWaitAsync, sceIoWaitAsyncCB, sceIoPollAsync, sceIoGetAsyncStat
+            let at = if nid == 0xcb05f8d6 { a2 } else { a1 } // sceIoGetAsyncStat
+            e.io_wait_async(a0, at)
+        }
+        0xb293727f | 0xa12a0514 | 0xab96437f | 0xb8a740f4 | 0x63632449 | 0xb2a628c1 | 0x6d08a871 => 0 // sceIoChangeAsyncPriority, sceIoSetAsyncCallback, sceIoSync, sceIoChstat, sceIoIoctl, sceIoAssign, sceIoUnassign
+        0x54f5fb11 => e.io_devctl() // sceIoDevctl
+        0xace946e8 => { // sceIoGetstat
+            let p = e.mem.cstr(a0, 1023)
+            e.io_stat(p, a1)
+        }
+        0xb29ddf9c => { // sceIoDopen
+            let p = e.mem.cstr(a0, 1023)
+            e.io.open_dir(p)
+        }
+        0xe3eb004c => e.io_next(a0, a1) // sceIoDread
+        0xeb092469 => e.io.close(a0) // sceIoDclose
+        0xf27a9c51 => { // sceIoRemove
+            let p = e.mem.cstr(a0, 1023)
+            e.io.remove(p)
+        }
+        0x06a70004 => { // sceIoMkdir
+            let p = e.mem.cstr(a0, 1023)
+            e.io.make_dir(p)
+        }
+        0x1117c65f => { // sceIoRmdir
+            let p = e.mem.cstr(a0, 1023)
+            e.io.remove_dir(p)
+        }
+        0x779103a0 => { // sceIoRename
+            let p = e.mem.cstr(a0, 1023)
+            let q = e.mem.cstr(a1, 1023)
+            e.io.rename(p, q)
+        }
+        0x55f4717d => { // sceIoChdir
+            let p = e.mem.cstr(a0, 1023)
+            e.io_chdir(p)
+        }
+
+        // Display.
+        0x0e20f177 => { // sceDisplaySetMode
+            e.display_mode = (a0, a1, a2)
+            0
+        }
+        0xdea197d4 => { // sceDisplayGetMode
+            if a0 != 0 { e.mem.w32(a0, e.display_mode.0) }
+            if a1 != 0 { e.mem.w32(a1, e.display_mode.1) }
+            if a2 != 0 { e.mem.w32(a2, e.display_mode.2) }
+            0
+        }
+        0x289d82fe => { // sceDisplaySetFrameBuf
+            if a3 > 1 { return .Some(0x80000107) }
+            if a0 != 0 && (!e.mem.ok(a0) || a0 & 15 != 0) { return .Some(0x80000103) }
+            if a1 & 63 != 0 { return .Some(0x80000104) }
+            if a2 > 3 { return .Some(0x80000108) }
+            if a3 == 0 {
+                e.fb = a0
+                e.fb_width = a1
+                e.fb_format = a2
+                e.fb_next = .None
+            } else { e.fb_next = .Some((a0, a1, a2)) }
+            0
+        }
+        0xeeda2e54 => { // sceDisplayGetFrameBuf
+            let now = (e.fb, e.fb_width, e.fb_format)
+            let f = if a3 == 1 { e.fb_next ?? now } else { now }
+            if a0 != 0 { e.mem.w32(a0, f.0) }
+            if a1 != 0 { e.mem.w32(a1, f.1) }
+            if a2 != 0 { e.mem.w32(a2, f.2) }
+            0
+        }
+        0x984c27e7 => e.wait_on(Wait { on: .Vblank, a: 1 }) // sceDisplayWaitVblankStart
+        0x46f186c3 => e.wait_on(Wait { on: .Vblank, a: 1, cb: true }) // sceDisplayWaitVblankStartCB
+        0x36cdfade => if e.in_vblank() { 1 } else { e.wait_on(Wait { on: .Vblank, a: 1 }) } // sceDisplayWaitVblank
+        0x8eb9ec49 => if e.in_vblank() { 1 } else { e.wait_on(Wait { on: .Vblank, a: 1, cb: true }) } // sceDisplayWaitVblankCB
+        0x40f1469c => if a0.to_i32() <= 0 { 0x800001fe } else { e.wait_on(Wait { on: .Vblank, a: a0 }) } // sceDisplayWaitVblankStartMulti
+        0x77ed8b3a => if a0.to_i32() <= 0 { 0x800001fe } else { e.wait_on(Wait { on: .Vblank, a: a0, cb: true }) } // sceDisplayWaitVblankStartMultiCB
+        0x9c6eaad7 => e.vblanks // sceDisplayGetVcount
+        0x4d4e10ec => if e.in_vblank() { 1 } else { 0 } // sceDisplayIsVblank
+        0xb4f378fa => if e.fb != 0 { 1 } else { 0 } // sceDisplayIsForeground
+        0x773dd3a3 => e.hcount() // sceDisplayGetCurrentHcount
+        0x210eab3a => e.vblanks * 286 + e.hcount() // sceDisplayGetAccumulatedHcount
+        0xdba6c4c4 => { // sceDisplayGetFramePerSec
+            e.cpu.f[0] = 0x426fc28f // 59.94006
+            return .None
+        }
+        0x7ed59bc4 | 0xa544c486 => 0 // sceDisplaySetHoldMode, sceDisplaySetResumeMode
+
+        // Graphics engine.
+        0xe47e40e4 => 0x04000000 // sceGeEdramGetAddr
+        0x1f6752ad => 0x00200000 // sceGeEdramGetSize
+        0xb77905ea => { // sceGeEdramSetAddrTranslation
+            let was = e.ge.translation
+            e.ge.translation = a0
+            was
+        }
+        0xab49e76a => e.ge_enqueue(a0, a1, a2, a3, false) // sceGeListEnQueue
+        0x1c0d95a6 => e.ge_enqueue(a0, a1, a2, a3, true) // sceGeListEnQueueHead
+        0x5fb86ab0 => e.ge_dequeue(a0) // sceGeListDeQueue
+        0xe0d68148 => e.ge_stall(a0, a1) // sceGeListUpdateStallAddr
+        0x03444eb4 => e.ge_list_sync(a0, a1) // sceGeListSync
+        0xb287bd61 => e.ge_draw_sync(a0) // sceGeDrawSync
+        0xa4fc06a4 => { // sceGeSetCallback
+            for i in 0u32..16 {
+                if !e.ge.callbacks[i.to_u64()].on {
+                    e.ge.callbacks[i.to_u64()] = GeCallback {
+                        on: true, signal: e.mem.r32(a0), signal_arg: e.mem.r32(a0 + 4), finish: e.mem.r32(a0 + 8), finish_arg: e.mem.r32(a0 + 12),
+                    }
+                    return .Some(i)
+                }
+            }
+            0x80000022
+        }
+        0x05db22ce => { // sceGeUnsetCallback
+            if a0 >= 16 { return .Some(0x80000100) }
+            e.ge.callbacks[a0.to_u64()].on = false
+            0
+        }
+        0xdc93cfef => if a0 < 256 { (a0 << 24) | e.ge.reg[a0.to_u64()] } else { 0x80000102 } // sceGeGetCmd
+        0x57c8945b => e.ge_get_matrix(a0, a1) // sceGeGetMtx
+        0x438a385a => e.ge_save(a0) // sceGeSaveContext
+        0x0bf608fb => e.ge_restore(a0) // sceGeRestoreContext
+        0xb448ec0d => e.ge_break(a0) // sceGeBreak
+        0x4c06e472 => e.ge_continue() // sceGeContinue
+
+        // Buttons.
+        0x6a2774f3 => { // sceCtrlSetSamplingCycle
+            let was = e.ctrl_cycle
+            e.ctrl_cycle = a0
+            was
+        }
+        0x02baad91 => { // sceCtrlGetSamplingCycle
+            e.mem.w32(a0, e.ctrl_cycle)
+            0
+        }
+        0x1f4011e6 => { // sceCtrlSetSamplingMode
+            if a0 > 1 { return .Some(0x80000107) }
+            let was = e.ctrl_mode
+            e.ctrl_mode = a0
+            was
+        }
+        0xda6b76a1 => { // sceCtrlGetSamplingMode
+            e.mem.w32(a0, e.ctrl_mode)
+            0
+        }
+        0x3a622550 => e.pad(a0, a1, false) // sceCtrlPeekBufferPositive
+        0xc152080a => e.pad(a0, a1, true) // sceCtrlPeekBufferNegative
+        0x1f803938 | 0x60b81f86 => { // sceCtrlReadBufferPositive, sceCtrlReadBufferNegative
+            // A read waits for the next sample, taken once a frame.
+            let n = e.pad(a0, a1, nid == 0x60b81f86) // sceCtrlReadBufferNegative
+            if n.to_i32() < 0 { return .Some(n) }
+            e.wait_on(Wait { on: .Vblank, a: 1, b: n })
+        }
+        0xb1d0e5cd | 0x0b588501 => { // sceCtrlPeekLatch, sceCtrlReadLatch
+            let (now, was) = (e.buttons, e.latch)
+            e.mem.w32(a0, now & ~was)
+            e.mem.w32(a0 + 4, was & ~now)
+            e.mem.w32(a0 + 8, now)
+            e.mem.w32(a0 + 12, ~now)
+            if nid == 0x0b588501 { e.latch = now } // sceCtrlReadLatch
+            1
+        }
+        0xa7144800 | 0x687660fa => 0 // sceCtrlSetIdleCancelThreshold, sceCtrlGetIdleCancelThreshold
+
+        // Sound.
+        0x5ec81c55 => e.audio_reserve(a0, a1, a2) // sceAudioChReserve
+        0x6fc46853 => e.audio_release(a0) // sceAudioChRelease
+        0x8c1009b2 => e.audio_output(a0, a1, a1, a2, false) // sceAudioOutput
+        0x136caf51 => e.audio_output(a0, a1, a1, a2, true) // sceAudioOutputBlocking
+        0xe2d56b2d => e.audio_output(a0, a1, a2, a3, false) // sceAudioOutputPanned
+        0x13f592bc => e.audio_output(a0, a1, a2, a3, true) // sceAudioOutputPannedBlocking
+        0xe9d97901 | 0xb011922f => e.audio_rest(a0) // sceAudioGetChannelRestLen, sceAudioGetChannelRestLength
+        0xcb2e439e => { // sceAudioSetChannelDataLen
+            if a0 >= 8 { return .Some(0x80260003) }
+            if a1 & 63 != 0 || a1 == 0 || a1 > 0xffc0 { return .Some(0x80260006) }
+            e.audio.ch[a0.to_u64()].samples = a1
+            0
+        }
+        0x95fd0c2d => { // sceAudioChangeChannelConfig
+            if a0 >= 8 { return .Some(0x80260003) }
+            e.audio.ch[a0.to_u64()].mono = a1 == 0x10
+            0
+        }
+        0xb7e1d8e7 => { // sceAudioChangeChannelVolume
+            if a0 >= 8 { return .Some(0x80260003) }
+            e.audio.ch[a0.to_u64()].left = a1
+            e.audio.ch[a0.to_u64()].right = a2
+            0
+        }
+        0x38553111 => e.src_reserve(a0, a1, a2) // sceAudioSRCChReserve
+        0x01562ba3 => e.src_reserve(a0, 44100, 2) // sceAudioOutput2Reserve
+        0x5c37c0ae | 0x43196845 => { // sceAudioSRCChRelease, sceAudioOutput2Release
+            e.audio.ch[8].on = false
+            0
+        }
+        0xe0727056 | 0x2d53f36e => e.audio_output(8, a0, a0, a1, true) // sceAudioSRCOutputBlocking, sceAudioOutput2OutputBlocking
+        0x63f2889c => { // sceAudioOutput2ChangeLength
+            e.audio.ch[8].samples = a0
+            0
+        }
+        0x647cef33 => e.audio_rest(8) // sceAudioOutput2GetRestSample
+
+        // Power, utilities, registry-like settings.
+        0x737486f2 | 0x843fbf43 | 0xb8d7b3fb | 0x04b7766e // scePowerSetClockFrequency, scePowerSetCpuClockFrequency, scePowerSetBusClockFrequency, scePowerRegisterCallback
+        | 0xdfa8baf8 | 0xdb9d28dd | 0xd6d016ef | 0xca3d34c1 | 0xefd3c963 | 0x78a1a796 => 0 // scePowerUnregisterCallback, scePowerUnregitserCallback, scePowerLock, scePowerUnlock, scePowerTick, scePowerIsSuspendRequired
+        0xfee03a2f | 0xfdb5bfe9 => CLOCK_MHZ.to_u32() // scePowerGetCpuClockFrequency, scePowerGetCpuClockFrequencyInt
+        0x478fe6f5 | 0xbd681969 => 111 // scePowerGetBusClockFrequency, scePowerGetBusClockFrequencyInt
+        0x34f9c463 => 222 // scePowerGetPllClockFrequencyInt
+        0xb1a52c83 => { // scePowerGetCpuClockFrequencyFloat
+            e.cpu.f[0] = 0x435e0000
+            return .None
+        }
+        0x9badb3eb => { // scePowerGetBusClockFrequencyFloat
+            e.cpu.f[0] = 0x42de0000
+            return .None
+        }
+        0x87440f5e | 0x0afd0d8b => 1 // scePowerIsPowerOnline, scePowerIsBatteryExist
+        0x1e490401 | 0xb4432bc8 | 0xd3075926 => 0 // scePowerIsBatteryCharging, scePowerGetBatteryChargingStatus, scePowerIsLowBattery
+        0x2085d15d => 100 // scePowerGetBatteryLifePercent
+        0x8efb3fa2 => 300 // scePowerGetBatteryLifeTime
+        0x28e12023 => 28 // scePowerGetBatteryTemp
+        0x483ce86b => 4135 // scePowerGetBatteryVolt
+        0xa5da2406 => { // sceUtilityGetSystemParamInt
+            // 8 is the language, 1 English; 9 the confirm button, 1 cross.
+            e.mem.w32(a1, match a0 {
+                8 | 9 => 1
+                _ => 0
+            })
+            0
+        }
+        0x34b78343 => { // sceUtilityGetSystemParamString
+            e.mem.put_str(a1, "bpsp", a2)
+            0
+        }
+        0x2a2b3de0 | 0xe49bfe92 | 0xc629af26 | 0xf7d8d092 // sceUtilityLoadModule, sceUtilityUnloadModule, sceUtilityLoadAvModule, sceUtilityUnloadAvModule
+        | 0x1579a159 | 0x64d50c56 => 0 // sceUtilityLoadNetModule, sceUtilityUnloadNetModule
+        // Dialogs open, are confirmed at once and close: 1 starting, 2 running, 3 done, 4 closing.
+        0x2ad8e239 | 0x50c4cd57 | 0xf6269b82 | 0x4db1e739 => { // sceUtilityMsgDialogInitStart, sceUtilitySavedataInitStart, sceUtilityOskInitStart, sceUtilityNetconfInitStart
+            e.dialog = 1
+            // The result field of the common header: 0 success, 1 cancelled.
+            e.mem.w32(a0 + 28, if nid == 0x2ad8e239 { 0 } else { 1 }) // sceUtilityMsgDialogInitStart
+            0
+        }
+        0x9a1c91d7 | 0x8874dbe0 | 0xf3f76017 | 0x6332aa39 => { // sceUtilityMsgDialogGetStatus, sceUtilitySavedataGetStatus, sceUtilityOskGetStatus, sceUtilityNetconfGetStatus
+            let s = e.dialog
+            if s == 1 { e.dialog = 2 }
+            if s == 2 { e.dialog = 3 }
+            if s == 4 { e.dialog = 0 }
+            s
+        }
+        0x95fc253b | 0xd4b95ffb | 0x4b85c861 | 0x91e70e35 => 0 // sceUtilityMsgDialogUpdate, sceUtilitySavedataUpdate, sceUtilityOskUpdate, sceUtilityNetconfUpdate
+        0x67af3428 | 0x9790b33c | 0x3dfaeba9 | 0xf88155f6 => { // sceUtilityMsgDialogShutdownStart, sceUtilitySavedataShutdownStart, sceUtilityOskShutdownStart, sceUtilityNetconfShutdownStart
+            e.dialog = 4
+            0
+        }
+        0x36aa6e91 | 0x5595a71a | 0x72189c48 => 0 // sceImposeSetLanguageMode, sceImposeSetHomePopup, sceImposeSetUMDPopup
+        0xfbabe411 => 0 // sceNetInetGetErrno
+        // No radio: networking calls fail as if switched off.
+        0x39af39a6 | 0x17943399 | 0xe2f91f9b | 0xf3370e61 | 0x281928a9 | 0xa9ed66b9 | 0xb3edd0ec | 0x6138194a => 0 // sceNetInit, sceNetInetInit, sceNetApctlInit, sceNetResolverInit, sceNetTerm, sceNetInetTerm, sceNetApctlTerm, sceNetResolverTerm
+        0x8b7b220f | 0x410b34aa | 0x7aa671bc | 0xcda85c99 | 0x8d7284ea | 0x2fe71fe7 | 0x4a114c7c => 0xffffffff // sceNetInetSocket, sceNetInetConnect, sceNetInetSend, sceNetInetRecv, sceNetInetClose, sceNetInetSetsockopt, sceNetInetGetsockopt
+        0xcfb957c6 | 0xd7763699 | 0x93440b11 => 0 // sceNetApctlConnect, sceWlanGetSwitchState, sceWlanDevIsPowerOn
+        0xc41c2853 => 1000000 // sceRtcGetTickResolution
+        0x3f7ad767 => { // sceRtcGetCurrentTick
+            e.mem.w64(a0, e.epoch + e.micros())
+            0
+        }
+        0x011f03c1 => return e.wide(e.epoch + e.micros()) // sceRtcGetAccumulativeTime
+        0x4cfa57b0 | 0xe7c27d1b => { // sceRtcGetCurrentClock, sceRtcGetCurrentClockLocalTime
+            // shortcut: local time is UTC until the front end passes a time zone.
+            e.put_date(a0, e.epoch + e.micros())
+            0
+        }
+        0x7ed29e40 => { // sceRtcSetTick
+            e.put_date(a0, e.mem.r64(a1))
+            0
+        }
+        0x6ff40acc => { // sceRtcGetTick
+            let .Some(t) = e.date_tick(a0) else { return .Some(0x80000005) }
+            e.mem.w64(a1, t)
+            0
+        }
+        0x34885e0d | 0x779242a2 => { // sceRtcConvertUtcToLocalTime, sceRtcConvertLocalTimeToUTC
+            e.mem.w64(a1, e.mem.r64(a0))
+            0
+        }
+        0x44f45e05 => e.tick_add(1) // sceRtcTickAddTicks
+        0x26d25a5d => e.tick_add(1) // sceRtcTickAddMicroseconds
+        0xf2a4afe5 => e.tick_add(1000000) // sceRtcTickAddSeconds
+        0xe6605bca => e.tick_add(60000000) // sceRtcTickAddMinutes
+        0x26d7a24a => e.tick_add(3600000000) // sceRtcTickAddHours
+        0xe51b4b7a => e.tick_add(86400000000) // sceRtcTickAddDays
+        0xcf3a2ca8 => e.tick_add(604800000000) // sceRtcTickAddWeeks
+        0x9ed0ae87 => { // sceRtcCompareTick
+            let (x, y) = (e.mem.r64(a0), e.mem.r64(a1))
+            if x < y { 0xffffffff } else if x > y { 1 } else { 0 }
+        }
+        0x42307a17 => if leap(a0) { 1 } else { 0 } // sceRtcIsLeapYear
+        0x05ef322c => if a1 < 1 || a1 > 12 { 0x80000107 } else { month_days(a0, a1) } // sceRtcGetDaysInMonth
+        0x57726bc1 => ((days_before(a0, std.num.clamp(a1, 1, 12)) + a2.to_u64()) % 7).to_u32() // sceRtcGetDayOfWeek
+        0x27c4594c => { // sceRtcGetTime_t
+            let t = e.date_tick(a0) ?? 0
+            e.mem.w32(a1, (t.saturating_sub(62135596800000000) / 1000000).to_u32())
+            0
+        }
+        0x46ebb729 => 0 // sceUmdCheckMedium
+        _ => {
+            if e.seen.insert(nid) {
+                let lib = e.imports[index].0.clone()
+                e.warn("Not implemented: $lib 0x${hex(nid)}")
+            }
+            0
+        }
+    }
+    .Some(r)
+}
+
+/// Returns a 64-bit value in $v0 and $v1.
+@overflow(wrap)
+priv fn Emu.wide(mut e: Emu, v: u64) -> Option<u32> {
+    e.cpu.r[3] = (v >> 32).to_u32()
+    .Some(v.to_u32())
+}
+
+@overflow(wrap)
+priv fn Emu.unix_micros(e: Emu) -> u64 { e.epoch + e.micros() - 62135596800000000 }
+
+@overflow(wrap)
+priv fn Emu.line_us(e: Emu) -> u64 { e.now + FRAME_US * CLOCK_MHZ - e.next_vblank }
+/// Vblank lasts from line 272 to 286; time in a frame counts from its start.
+@overflow(wrap)
+priv fn Emu.in_vblank(e: Emu) -> bool { e.line_us() / CLOCK_MHZ < 731 }
+@overflow(wrap)
+priv fn Emu.hcount(e: Emu) -> u32 { ((e.line_us() / CLOCK_MHZ * 286 / FRAME_US + 272) % 286).to_u32() }
+
+@overflow(wrap)
+priv fn Emu.pad(mut e: Emu, at: u32, n: u32, negative: bool) -> u32 {
+    if n > 64 { return 0x80000104 }
+    let t = e.micros().to_u32()
+    for i in 0..n {
+        let p = at + i * 16
+        e.mem.w32(p, t)
+        e.mem.w32(p + 4, if negative { ~e.buttons } else { e.buttons })
+        let (x, y) = if e.ctrl_mode == 1 { e.stick } else { (128u32, 128u32) }
+        e.mem.w32(p + 8, x | (y << 8))
+        e.mem.w32(p + 12, 0)
+    }
+    if n == 0 { 0 } else { 1 }
+}
+
+/// A small `printf`: %d %i %u %x %X %p %s %c %%, with widths and zero padding.
+@overflow(wrap)
+priv fn Emu.format(e: Emu, at: u32, first: u32) -> str {
+    let f = e.mem.cstr(at, 4096)
+    let out = ""
+    let arg = first
+    let i = 0u64
+    let b: [u8] = f
+    while i < b.len() {
+        if b[i] != '%' || i + 1 >= b.len() {
+            if b[i] < 128 { out.push_byte(b[i]) }
+            i += 1
+            continue
+        }
+        i += 1
+        let pad: u8 = ' '
+        if b[i] == '0' { pad = '0' }
+        let width = 0u64
+        while i < b.len() && ((b[i] >= '0' && b[i] <= '9') || b[i] == 'l' || b[i] == '-' || b[i] == '.') {
+            if b[i] >= '0' && b[i] <= '9' { width = std.num.min(width * 10 + (b[i] - '0').to_u64(), 64) }
+            i += 1
+        }
+        if i >= b.len() { break }
+        let v = if arg < 8 { e.a(arg) } else { e.mem.r32(e.cpu.r[29] + (arg - 8) * 4) }
+        let s = match b[i] {
+            'd' | 'i' => "${v.to_i32()}"
+            'u' => "$v"
+            'x' | 'p' | 'X' => {
+                let h = hex(v)
+                let k = 0u64
+                while k < 7 && h.byte(k) == '0' { k += 1 }
+                part(h, k, 8)
+            }
+            's' => e.mem.cstr(v, 4096)
+            'c' => { let c = ""; c.push_byte(std.num.min(v & 0xff, 127).to_u8()); c }
+            _ => "%"
+        }
+        if b[i] != '%' { arg += 1 }
+        for _k in s.len()..std.num.max(width, s.len()) { out.push_byte(pad) }
+        out.push(s)
+        i += 1
+    }
+    out
+}
+
+// Dates count microseconds from 0001-01-01 in the proleptic Gregorian calendar.
+
+@overflow(wrap)
+pub fn leap(y: u32) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+@overflow(wrap)
+pub fn month_days(y: u32, m: u32) -> u32 {
+    match m {
+        2 => if leap(y) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+/// Days from 0001-01-01 to the first of month `m` of year `y`.
+@overflow(wrap)
+pub fn days_before(y: u32, m: u32) -> u64 {
+    let p = std.num.max(y, 1).to_u64() - 1
+    let d = p * 365 + p / 4 - p / 100 + p / 400
+    for k in 1u32..m { d += month_days(y, k).to_u64() }
+    d
+}
+
+/// Splits ticks into (year, month, day, microsecond of the day).
+@overflow(wrap)
+pub fn split_date(tick: u64) -> (u32, u32, u32, u64) {
+    let day = tick / 86400000000
+    let y = std.num.min(day / 366, 9998).to_u32() + 1
+    while y < 9999 && days_before(y + 1, 1) <= day { y += 1 }
+    let m = 1u32
+    while m < 12 && days_before(y, m + 1) <= day { m += 1 }
+    (y, m, (day - days_before(y, m)).to_u32() + 1, tick % 86400000000)
+}
+
+/// Writes a `ScePspDateTime`.
+@overflow(wrap)
+priv fn Emu.put_date(mut e: Emu, at: u32, tick: u64) {
+    let (y, m, d, us) = split_date(tick)
+    let s = (us / 1000000).to_u32()
+    e.mem.w16(at, y)
+    e.mem.w16(at + 2, m)
+    e.mem.w16(at + 4, d)
+    e.mem.w16(at + 6, s / 3600)
+    e.mem.w16(at + 8, s / 60 % 60)
+    e.mem.w16(at + 10, s % 60)
+    e.mem.w32(at + 12, (us % 1000000).to_u32())
+}
+
+@overflow(wrap)
+priv fn Emu.date_tick(e: Emu, at: u32) -> Option<u64> {
+    let (y, m, d) = (e.mem.r16(at), e.mem.r16(at + 2), e.mem.r16(at + 4))
+    if y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > month_days(y, m) { return .None }
+    let s = e.mem.r16(at + 6).to_u64() * 3600 + e.mem.r16(at + 8).to_u64() * 60 + e.mem.r16(at + 10).to_u64()
+    .Some((days_before(y, m) + d.to_u64() - 1) * 86400000000 + s * 1000000 + e.mem.r32(at + 12).to_u64())
+}
+
+/// `sceRtcTickAdd*`: destination, source, then a count of `unit` microseconds, 64-bit in $a2:$a3.
+@overflow(wrap)
+priv fn Emu.tick_add(mut e: Emu, unit: u64) -> u32 {
+    let n = e.a(2).to_u64() | (e.a(3).to_u64() << 32)
+    // Days and weeks take a 32-bit count.
+    let n = if unit >= 86400000000 { e.a(2).to_i32().to_i64().to_u64() } else { n }
+    e.mem.w64(e.a(0), e.mem.r64(e.a(1)) + n * unit)
+    0
+}
