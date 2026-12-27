@@ -119,6 +119,8 @@ pub fn Emu.load_module(mut e: Emu, file: [u8]) -> u64 fails { LoadError } {
         }
     }
 
+    // Programs linked to a fixed address name the section instead.
+    if module_info_section(d) is .Some(at) { info = base + at }
     let gp = e.mem.r32(info + 32)
     let entry = u32_at(d, 24)
     let m = Module {
@@ -129,6 +131,20 @@ pub fn Emu.load_module(mut e: Emu, file: [u8]) -> u64 fails { LoadError } {
     e.link_imports(e.mem.r32(info + 44), e.mem.r32(info + 48))
     e.modules.push(move m)
     e.modules.len() - 1
+}
+
+/// The address of section `.rodata.sceModuleInfo`, if the file still has section names.
+@overflow(wrap)
+priv fn module_info_section(d: [u8]) -> Option<u32> {
+    let shoff = u32_at(d, 32).to_u64()
+    let names = u32_at(d, shoff + u16_at(d, 50).to_u64() * 40 + 16).to_u64()
+    let want: [u8] = ".rodata.sceModuleInfo"
+    for i in 0..u16_at(d, 48).to_u64() {
+        let s = shoff + i * 40
+        let n = names + u32_at(d, s).to_u64()
+        if shoff != 0 && n + want.len() < d.len() && d[n..n + want.len()] == want { return .Some(u32_at(d, s + 12)) }
+    }
+    .None
 }
 
 priv fn seg_of(segs: Vec<u32>, i: u32) -> u32 { if i.to_u64() < segs.len() { segs[i.to_u64()] } else { 0 } }

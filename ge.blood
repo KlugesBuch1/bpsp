@@ -18,6 +18,8 @@ pub struct GeList {
     /// The argument of the last SIGNAL or FINISH, for the END after it.
     pub last: u32
     pub signal: u32
+    /// When the hardware would be done with it.
+    pub done_at: u64
 }
 
 @derive(Copy)
@@ -48,14 +50,19 @@ pub struct Ge {
     pub busy: bool
     /// Result of the last BBOX: something may be visible.
     pub visible: bool
-    pub prims: u64
+    /// When the hardware would be done with everything so far, and cycles spent on the current list.
+    pub free_at: u64
+    pub cost: u64
+    /// The last primitive type but 7, which means the same again.
+    pub last_prim: u32
+    pub carry: Vec<Vert>
 }
 
 pub fn Ge.new() -> Ge {
     Ge {
         reg: [0; 256], bones: [0.0; 96], world: [0.0; 12], view: [0.0; 12], proj: [0.0; 16], texm: [0.0; 12], clut: [0; 1024],
         vaddr: 0, iaddr: 0, offset: 0, lists: [], callbacks: [GeCallback {}; 16], translation: 0x400, next_id: 0,
-        busy: false, visible: true, prims: 0,
+        busy: false, visible: true, free_at: 0, cost: 0, last_prim: 0, carry: [],
     }
 }
 
@@ -84,7 +91,7 @@ pub fn Emu.ge_enqueue(mut e: Emu, addr: u32, stall: u32, cb: u32, args: u32, hea
     e.ge.next_id += 1
     let id = 0x35000000 | (e.ge.next_id & 0xffffff)
     let l = GeList {
-        id, pc: addr & 0x0fffffff, stall: stall & 0x0fffffff, cb, state: .Queued, stack: [(0, 0); 8], depth: 0, last: 0, signal: 0,
+        id, pc: addr & 0x0fffffff, stall: stall & 0x0fffffff, cb, state: .Queued, stack: [(0, 0); 8], depth: 0, last: 0, signal: 0, done_at: 0,
     }
     if args != 0 && e.mem.r32(args) >= 8 && e.mem.r32(args + 4) != 0 { e.ge_restore(e.mem.r32(args + 4)) }
     if head { let _ = try e.ge.lists.insert(0, l) } else { e.ge.lists.push(l) }
@@ -107,9 +114,9 @@ pub fn Emu.ge_stall(mut e: Emu, id: u32, stall: u32) -> u32 {
     0
 }
 
-priv fn sync_code(s: ListState) -> u32 {
-    match s {
-        .Done => 0
+priv fn sync_code(l: GeList, now: u64) -> u32 {
+    match l.state {
+        .Done => if now < l.done_at { 2 } else { 0 }
         .Queued => 1
         .Stalled => 3
         .Paused => 4
@@ -119,17 +126,26 @@ priv fn sync_code(s: ListState) -> u32 {
 pub fn Emu.ge_list_sync(mut e: Emu, id: u32, mode: u32) -> u32 {
     let .Some(i) = e.ge.list(id) else { return 0x80000100 }
     if mode > 1 { return 0x80000107 }
-    if mode == 1 { sync_code(e.ge.lists[i].state) } else { 0 }
+    if mode == 1 { sync_code(e.ge.lists[i], e.now) } else { e.ge_wait(e.ge.lists[i].done_at) }
 }
 
 pub fn Emu.ge_draw_sync(mut e: Emu, mode: u32) -> u32 {
     if mode > 1 { return 0x80000107 }
     if mode == 1 {
-        for l in e.ge.lists { if l.state != .Done { return sync_code(l.state) } }
+        for l in e.ge.lists {
+            let s = sync_code(l, e.now)
+            if s != 0 { return s }
+        }
         return 0
     }
+    let r = e.ge_wait(e.ge.free_at)
     e.ge.lists.retain { l => l.state != .Done }
-    0
+    r
+}
+
+/// Blocks until the drawing that ends at `at` is done.
+priv fn Emu.ge_wait(mut e: Emu, at: u64) -> u32 {
+    if at <= e.now { 0 } else { e.wait_on(Wait { on: .Audio, until: at }) }
 }
 
 pub fn Emu.ge_break(mut e: Emu, mode: u32) -> u32 {
@@ -163,7 +179,12 @@ pub fn Emu.ge_run(mut e: Emu) {
         if e.ge.lists[i].state == .Paused { break }
         let l = e.ge.lists[i]
         l.state = .Queued
+        let start = std.num.max(e.now, e.ge.free_at)
+        e.ge.cost = 2000
+        e.ge.free_at = start
         e.ge_list(mut l)
+        e.ge.free_at = start + e.ge.cost
+        l.done_at = e.ge.free_at
         e.ge.lists[i] = l
         if l.state != .Done { break }
         i += 1
@@ -179,7 +200,7 @@ priv fn Emu.ge_callback(mut e: Emu, l: GeList, finish: bool) {
     let gp = e.main_gp()
     e.interrupt(Interrupt {
         entry: if finish { c.finish } else { c.signal }, a0: l.last & 0xffff, a1: if finish { c.finish_arg } else { c.signal_arg },
-        a2: l.pc, gp, uid: 0,
+        a2: if e.sdk_version <= 0x02000010 { 0 } else { l.pc }, gp, uid: 0, at: e.ge.free_at + e.ge.cost,
     })
 }
 
@@ -189,6 +210,7 @@ priv fn Emu.ge_list(mut e: Emu, mut l: GeList) {
     let left = 20000000u32
     while left > 0 {
         left -= 1
+        e.ge.cost += 2
         if l.stall != 0 && l.pc == l.stall {
             l.state = .Stalled
             return
@@ -224,6 +246,7 @@ priv fn Emu.ge_list(mut e: Emu, mut l: GeList) {
                 l.last = arg
             }
             0x0f => {
+                e.ge.cost += 10000
                 l.signal = 2
                 l.last = arg
             }
@@ -545,8 +568,8 @@ priv fn Ge.mirror(g: Ge, k: u32, n: Vec3) -> f32 {
 /// Takes a vertex to clip space, lit and with its texture coordinates in texels.
 @overflow(wrap)
 priv fn Emu.shade(e: Emu, l: Layout, r: Raw) -> Vert {
-    let tw = (1u32 << std.num.min(e.ge.reg[0xb8] & 15, 9)).to_f32()
-    let th = (1u32 << std.num.min((e.ge.reg[0xb8] >> 8) & 15, 9)).to_f32()
+    let tw = (1u32 << (e.ge.reg[0xb8] & 15)).to_f32()
+    let th = (1u32 << ((e.ge.reg[0xb8] >> 8) & 15)).to_f32()
     let out = Vert { x: r.pos.x, y: r.pos.y, z: r.pos.z, w: 1.0, u: r.u, v: r.v, q: 1.0, c: r.color, s: [0.0; 4], fog: 1.0 }
     if l.through { return out }
     let pos = r.pos
@@ -637,8 +660,7 @@ priv fn Emu.light(e: Emu, mut out: Vert, l: Layout, r: Raw, pos: Vec3, n: Vec3) 
         if ty == 2 {
             let sd = 0x6f + k * 3
             let axis = norm(Vec3 { x: e.ge.f(sd), y: e.ge.f(sd + 1), z: e.ge.f(sd + 2) })
-            let cos = -dot(axis, d)
-            let cos = if dot(axis, axis) > 0.0 { cos } else { 0.0 }
+            let cos = dot(axis, d)
             att = if cos >= e.ge.f(0x8b + k) { att * std.num.max(cos, 0.0).pow(e.ge.f(0x87 + k)) } else { 0.0 }
         }
         let ndl = std.num.max(dot(n, d), 0.0)
@@ -657,7 +679,7 @@ priv fn Emu.light(e: Emu, mut out: Vert, l: Layout, r: Raw, pos: Vec3, n: Vec3) 
     }
     let separate = g[0x5e] & 1 == 1
     for i in 0u64..3 {
-        out.c[i] = std.num.clamp(if separate { c[i] } else { c[i] + s[i] }, 0.0, 255.0)
+        out.c[i] = std.num.clamp((if separate { c[i] } else { c[i] + s[i] }) + 0.5, 0.0, 255.0)
         out.s[i] = if separate { std.num.clamp(s[i], 0.0, 255.0) } else { 0.0 }
     }
     out.c[3] = std.num.clamp(alpha * (g[0x5d] & 0xff).to_f32() / 255.0, 0.0, 255.0)
@@ -700,12 +722,48 @@ priv fn Emu.ge_prim(mut e: Emu, arg: u32) {
     let kind = (arg >> 16) & 7
     let n = arg & 0xffff
     if n == 0 { return }
-    e.ge.prims += 1
+    let more = kind == 7
+    if more { kind = e.ge.last_prim } else { e.ge.last_prim = kind }
+    e.ge.cost += n.to_u64() * 40
     let l = layout(e.ge.reg[0x12])
     let vs: Vec<Vert> = Vec.with_capacity(n.to_u64())
     for i in 0..n { vs.push(e.shade(l, e.vertex(l, e.index(l, i)))) }
     e.advance(l, n)
+    // Vertices need a position to be drawn as they are.
+    if l.through && (l.t >> 7) & 3 == 0 { return }
+    if more {
+        // It goes on where the last call left off.
+        let all = std.mem.replace(mut e.ge.carry, [])
+        for v in vs { all.push(v) }
+        vs = move all
+    }
     e.draw(l, kind, vs)
+    // What a continuation needs: a strip's end, a fan's hub and rim, or a primitive's first vertices.
+    let k = vs.len()
+    let keep = match kind {
+        1 | 6 => k % 2
+        2 | 5 => 1
+        3 => k % 3
+        4 => std.num.min(k, 2)
+        _ => 0
+    }
+    e.ge.carry.clear()
+    if kind == 5 && k > 1 { e.ge.carry.push(vs[0]) }
+    for i in k - keep..k { e.ge.carry.push(vs[i]) }
+}
+
+/// Whether all of `vs` lie beyond the same side of the view, which the hardware does not draw.
+priv fn beyond(vs: [Vert]) -> bool {
+    let m = 15u32
+    for v in vs {
+        let s = 0u32
+        if v.x > v.w { s = s | 1 }
+        if v.x < -v.w { s = s | 2 }
+        if v.y > v.w { s = s | 4 }
+        if v.y < -v.w { s = s | 8 }
+        m = m & s
+    }
+    m != 0
 }
 
 /// Assembles primitives: 0 points, 1 lines, 2 line strip, 3 triangles, 4 strip, 5 fan, 6 sprites.
@@ -716,7 +774,7 @@ priv fn Emu.draw(mut e: Emu, l: Layout, kind: u32, vs: Vec<Vert>) {
     match kind {
         0 => for i in 0..n {
             let v = vs[i]
-            if v.w > 0.0 && e.to_screen(l, mut v) { point(mut e.mem, e.ge.clut, p, v) }
+            if v.w > 0.0 && (l.through || !beyond([v])) && e.to_screen(l, mut v) { point(mut e.mem, e.ge.clut, p, v) }
         }
         1 | 2 => {
             let i = 0u64
@@ -742,7 +800,7 @@ priv fn Emu.draw(mut e: Emu, l: Layout, kind: u32, vs: Vec<Vert>) {
             while i + 1 < n {
                 let a = vs[i]
                 let b = vs[i + 1]
-                if a.w > 0.0 && b.w > 0.0 && e.to_screen(l, mut a) && e.to_screen(l, mut b) { sprite(mut e.mem, e.ge.clut, p, a, b) }
+                if a.w > 0.0 && b.w > 0.0 && (l.through || !beyond([a, b])) && e.to_screen(l, mut a) && e.to_screen(l, mut b) { e.ge.cost += sprite(mut e.mem, e.ge.clut, p, a, b) * p.cost }
                 i += 2
             }
         }
@@ -755,6 +813,7 @@ priv fn Emu.line(mut e: Emu, l: Layout, p: Pipe, a: Vert, b: Vert) {
     let a = a
     let b = b
     if !l.through {
+        if beyond([a, b]) { return }
         let (da, db) = (a.z + a.w, b.z + b.w)
         if da < 0.0 && db < 0.0 { return }
         if da < 0.0 { a = mix(a, b, da / (da - db)) } else if db < 0.0 { b = mix(a, b, da / (da - db)) }
@@ -770,9 +829,11 @@ priv fn Emu.triangle(mut e: Emu, l: Layout, p: Pipe, a: Vert, b: Vert, c: Vert) 
         e.flat(l, p, a, b, c, c)
         return
     }
+    if beyond([a, b, c]) { return }
     let da = a.z + a.w
     let db = b.z + b.w
     let dc = c.z + c.w
+    if !p.clamp && (da < 0.0 || db < 0.0 || dc < 0.0) { return }
     if da >= 0.0 && db >= 0.0 && dc >= 0.0 {
         e.flat(l, p, a, b, c, c)
         return
@@ -806,7 +867,7 @@ priv fn Emu.flat(mut e: Emu, l: Layout, p: Pipe, a: Vert, b: Vert, c: Vert, last
         b.s = last.s
         c.s = last.s
     }
-    triangle(mut e.mem, e.ge.clut, p, a, b, c)
+    e.ge.cost += triangle(mut e.mem, e.ge.clut, p, a, b, c) * p.cost
 }
 
 /// BBOX: remembers whether the box's corners are all outside one side of the view.
@@ -908,6 +969,14 @@ priv fn Emu.ge_patch(mut e: Emu, arg: u32, spline: bool) {
                     grid.push(e.shade(lay, r))
                 }
             }
+            // Patches can also be drawn as their lines or points.
+            let how = e.ge.reg[0x37] & 3
+            if how == 2 { e.draw(l, 0, grid) }
+            if how == 1 {
+                for j in 0..dv + 1 { for i in 0..du { e.line(l, p, grid[j * (du + 1) + i], grid[j * (du + 1) + i + 1]) } }
+                for j in 0..dv { for i in 0..du + 1 { e.line(l, p, grid[j * (du + 1) + i], grid[(j + 1) * (du + 1) + i]) } }
+            }
+            if how == 1 || how == 2 { continue }
             for j in 0..dv {
                 for i in 0..du {
                     let a = j * (du + 1) + i

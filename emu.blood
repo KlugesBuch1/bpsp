@@ -133,6 +133,8 @@ pub struct Interrupt {
     pub gp: u32
     /// The alarm or timer to rearm with what the handler returns, 0 for none.
     pub uid: u32
+    /// Not before this time.
+    pub at: u64 = 0
 }
 
 @derive(Copy)
@@ -546,8 +548,9 @@ pub fn Emu.interrupt(mut e: Emu, it: Interrupt) { if it.entry != 0 { e.pending.p
 @overflow(wrap)
 priv fn Emu.enter_interrupt(mut e: Emu) {
     if e.pending.is_empty() || e.in_intr || e.intr_off { return }
-    let it = e.pending[0]
-    let _ = try e.pending.remove(0)
+    let .Some(i) = e.pending.find_index({ p => p.at <= e.now }) else { return }
+    let it = e.pending[i]
+    let _ = try e.pending.remove(i)
     e.intr_cpu = e.cpu
     e.in_intr = true
     e.intr_uid = it.uid
@@ -608,6 +611,7 @@ priv fn Emu.vtimer_due(e: Emu, k: u64) -> u64 {
 @overflow(wrap)
 priv fn Emu.next_event(e: Emu) -> u64 {
     let at = e.next_vblank
+    for p in e.pending { at = std.num.min(at, p.at) }
     for t in e.threads { if t.state == .Waiting { at = std.num.min(at, t.wait.until) } }
     for k in 0..e.objs.len() {
         match e.objs[k].kind {

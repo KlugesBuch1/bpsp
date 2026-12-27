@@ -42,6 +42,8 @@ priv struct Level { at: u32, stride: u32, w: i32, h: i32 }
 /// Everything a pixel needs to know, unpacked from the registers once per draw call.
 @derive(Copy)
 pub struct Pipe {
+    /// Cycles the hardware takes for a pixel, more or less.
+    pub cost: u64
     fb: u32
     fb_w: u32
     fb_fmt: u32
@@ -53,6 +55,8 @@ pub struct Pipe {
     y1: i32
     pub smooth: bool
     through: bool
+    /// Depths beyond the range are clamped instead of dropped.
+    pub clamp: bool
     clear: bool
     clear_color: bool
     clear_alpha: bool
@@ -102,6 +106,8 @@ pub struct Pipe {
     dither: bool
     dith: [u32; 4]
     logic: u32
+    /// Nothing depends on what the framebuffer holds but its alpha.
+    plain: bool
     /// Framebuffer bits to leave alone, as 8888.
     keep: u32
     cull: u32
@@ -123,11 +129,14 @@ pub fn Pipe.new(g: Ge, through: bool) -> Pipe {
     let tflt = r[0xc6]
     let zt = r[0x23] & 1 == 1
     let zoff = 0x04000000u32
+    let plain = !clear && r[0x24] & 1 == 0 && (!zt || r[0xde] & 7 == 1) && r[0x21] & 1 == 0 && r[0x20] & 1 == 0 && r[0x28] & 1 == 0
+        && r[0xe8] == 0 && r[0xe9] & 0xff == 0
     Pipe {
+        plain, cost: if tex { 2 } else { 1 },
         fb: zoff | (r[0x9c] & 0x1ffff0), fb_w: r[0x9d] & 0x7fc, fb_fmt: r[0xd2] & 3, zb: zoff | (r[0x9e] & 0x1ffff0), zb_w: r[0x9f] & 0x7fc,
         x0: std.num.max(r[0xd4] & 0x3ff, r[0x15] & 0).to_i32(), y0: ((r[0xd4] >> 10) & 0x3ff).to_i32(),
         x1: (r[0xd5] & 0x3ff).to_i32(), y1: ((r[0xd5] >> 10) & 0x3ff).to_i32(),
-        smooth: r[0x50] & 1 == 1, through, clear, clear_color: r[0xd3] & 0x100 != 0, clear_alpha: r[0xd3] & 0x200 != 0,
+        smooth: r[0x50] & 1 == 1, through, clamp: r[0x1c] & 1 == 1, clear, clear_color: r[0xd3] & 0x100 != 0, clear_alpha: r[0xd3] & 0x200 != 0,
         clear_depth: r[0xd3] & 0x400 != 0,
         tex, tex_fmt: r[0xc3] & 15, swizzled: r[0xc2] & 1 == 1, levels, max_level: ((r[0xc2] >> 16) & 7).to_i32(),
         lod_mode: r[0xc8] & 3, lod_bias: ((r[0xc8] >> 16) & 0xff).to_i8().to_f32() / 16.0,
@@ -219,15 +228,15 @@ priv fn dxt(m: Mem, fmt: u32, l: Level, x: u32, y: u32) -> u32 {
         let v = match i {
             0 => p
             1 => q
-            2 => if c0 > c1 || fmt != 8 { (p * 2 + q) / 3 } else { (p + q) / 2 }
-            _ => if c0 > c1 || fmt != 8 { (p + q * 2) / 3 } else { 0 }
+            2 => if c0 > c1 { (p * 2 + q) / 3 } else { (p + q) / 2 }
+            _ => if c0 > c1 { (p + q * 2) / 3 } else { 0 }
         }
         rgb = rgb | (v << (k * 8))
     }
     if fmt == 8 {
         if i == 3 && c0 <= c1 { a = 0 }
     } else if fmt == 9 {
-        a = ((m.r16(b + 8 + (y & 3) * 2) >> ((x & 3) * 4)) & 15) * 17
+        a = ((m.r16(b + 8 + (y & 3) * 2) >> ((x & 3) * 4)) & 15) * 16
     } else {
         let a0 = m.r8(b + 14)
         let a1 = m.r8(b + 15)
@@ -250,8 +259,10 @@ priv fn wrap(i: i32, n: i32, clamp: bool) -> u32 {
 priv fn sample(m: Mem, clut: [u8; 1024], p: Pipe, u: f32, v: f32, level: u64, linear: bool) -> u32 {
     let l = p.levels[level]
     let k = 1.0 / (1u32 << level.to_u32()).to_f32()
-    let u = if level == 0 { u } else { u * k }
-    let v = if level == 0 { v } else { v * k }
+    // Projected coordinates come out a touch low on the hardware.
+    let off = if p.through { 0.0 } else { 0.004 }
+    let u = if u > 0.0 { u * k - off } else { u * k }
+    let v = if v > 0.0 { v * k - off } else { v * k }
     if !linear {
         return texel(m, clut, p, l, wrap(u.floor().to_i32(), l.w, p.clamp_u), wrap(v.floor().to_i32(), l.h, p.clamp_v))
     }
@@ -341,9 +352,10 @@ priv fn factor(kind: u32, other: u32, sa: u32, da: u32, fix: u32) -> u32 {
         3 => 255 - sa
         4 => da
         5 => 255 - da
-        6 => std.num.min(sa * 2, 255)
+        // Doubled alphas may exceed one.
+        6 => sa * 2
         7 => 255 - std.num.min(sa * 2, 255)
-        8 => std.num.min(da * 2, 255)
+        8 => da * 2
         9 => 255 - std.num.min(da * 2, 255)
         _ => fix
     }
@@ -401,6 +413,8 @@ priv fn logic(op: u32, s: u32, d: u32) -> u32 {
 /// Combines the texture and the vertex color.
 @overflow(wrap)
 priv fn textured(p: Pipe, t: u32, c: u32) -> u32 {
+    // White times the texture is the texture: most 2D drawing.
+    if c == 0xffffffff && p.func == 0 && !p.double { return if p.func_alpha { t } else { t | 0xff000000 } }
     let ta = t >> 24
     let ca = c >> 24
     let a = if !p.func_alpha { ca } else {
@@ -458,6 +472,11 @@ priv fn pixel(mut m: Mem, clut: [u8; 1024], p: Pipe, x: i32, y: i32, z: u32, c: 
         if !(match p.color_test { 0 => false, 2 => hit, _ => !hit }) { return }
     }
     if p.alpha_test != 1 && !passes(p.alpha_test, (c >> 24) & p.alpha_mask, p.alpha_ref & p.alpha_mask) { return }
+    if p.plain {
+        if p.z_write { m.w16(zat, z) }
+        store(mut m, p, at, if p.fb_fmt == 0 { c } else { (c & 0x00ffffff) | (load(m, p, at) & 0xff000000) })
+        return
+    }
     let old = if p.stencil || p.blend || p.logic != 3 || p.keep != 0 || p.fb_fmt != 0 { load(m, p, at) } else { 0 }
     // The framebuffer's alpha is the stencil; only the stencil unit changes it.
     let st = old >> 24
@@ -544,14 +563,14 @@ pub fn line(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b: Vert) {
     }
 }
 
-/// A rectangle between two corners. The second gives color, depth and fog.
+/// A rectangle between two corners. The second gives color, depth and fog. Returns its pixels.
 @overflow(wrap)
-pub fn sprite(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b: Vert) {
+pub fn sprite(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b: Vert) -> u64 {
     let z = depth(b.z)
-    if !p.through && (b.z < p.z_min || b.z > p.z_max) { return }
+    if !p.through && !p.clamp && (b.z < p.z_min || b.z > p.z_max) { return 0 }
     let (left, right) = if a.x < b.x { (a.x, b.x) } else { (b.x, a.x) }
     let (top, bottom) = if a.y < b.y { (a.y, b.y) } else { (b.y, a.y) }
-    if right == left || bottom == top { return }
+    if right == left || bottom == top { return 0 }
     let qa = if a.q == 0.0 { 1.0 } else { 1.0 / a.q }
     let qb = if b.q == 0.0 { 1.0 } else { 1.0 / b.q }
     let (au, av, bu, bv) = (a.u * qa, a.v * qa, b.u * qb, b.v * qb)
@@ -581,6 +600,7 @@ pub fn sprite(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b: Vert) {
         }
         y += 1
     }
+    if x1 >= x0 && y1 >= y0 { (x1 - x0 + 1).to_u64() * (y1 - y0 + 1).to_u64() } else { 0 }
 }
 
 /// A pixel exactly on an edge belongs to the triangle whose left or top that edge is.
@@ -597,17 +617,18 @@ priv fn edge(sx: i32, sy: i32, ex: i32, ey: i32, px: i32, py: i32) -> i64 {
 @inline
 priv fn fix(x: f32) -> i32 { (x * 16.0).floor().to_i32() }
 
+/// Draws a triangle and returns its pixels.
 @overflow(wrap)
-pub fn triangle(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b0: Vert, c0: Vert) {
+pub fn triangle(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b0: Vert, c0: Vert) -> u64 {
     let b = b0
     let c = c0
-    if !p.through {
-        if (a.z < p.z_min && b.z < p.z_min && c.z < p.z_min) || (a.z > p.z_max && b.z > p.z_max && c.z > p.z_max) { return }
+    if !p.through && !p.clamp {
+        if (a.z < p.z_min && b.z < p.z_min && c.z < p.z_min) || (a.z > p.z_max && b.z > p.z_max && c.z > p.z_max) { return 0 }
     }
     let (ax, ay) = (fix(a.x), fix(a.y))
     let area = (fix(b.x) - ax).to_i64() * (fix(c.y) - ay).to_i64() - (fix(b.y) - ay).to_i64() * (fix(c.x) - ax).to_i64()
-    if area == 0 { return }
-    if (p.cull == 1 && area < 0) || (p.cull == 2 && area > 0) { return }
+    if area == 0 { return 0 }
+    if (p.cull == 1 && area > 0) || (p.cull == 2 && area < 0) { return 0 }
     if area < 0 {
         b = c0
         c = b0
@@ -618,7 +639,7 @@ pub fn triangle(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b0: Vert, c0: Ve
     let x1 = std.num.min((std.num.max(ax, std.num.max(bx, cx)) - 8) >> 4, p.x1)
     let y0 = std.num.max((std.num.min(ay, std.num.min(by, cy)) - 8 + 15) >> 4, p.y0)
     let y1 = std.num.min((std.num.max(ay, std.num.max(by, cy)) - 8) >> 4, p.y1)
-    if x0 > x1 || y0 > y1 { return }
+    if x0 > x1 || y0 > y1 { return 0 }
 
     let px = x0 * 16 + 8
     let py = y0 * 16 + 8
@@ -645,16 +666,19 @@ pub fn triangle(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b0: Vert, c0: Ve
         lod(p, (ta.to_f64() * 256.0 * inv).sqrt().to_f32())
     } else { (0u64, false) }
 
+    let drawn = 0u64
     let y = y0
     while y <= y1 {
         let (ea, eb, ec) = (ra, rb, rc)
         let x = x0
         while x <= x1 {
             if (ea + ba) | (eb + bb) | (ec + bc) >= 0 {
+                drawn += 1
                 let wa = (ea.to_f64() * inv).to_f32()
                 let wb = (eb.to_f64() * inv).to_f32()
                 let wc = 1.0 - wa - wb
-                let z = a.z * wa + b.z * wb + c.z * wc
+                let z = c.z + (a.z - c.z) * wa + (b.z - c.z) * wb
+                if p.clamp { z = std.num.clamp(z, 0.0, 65535.0) }
                 if p.through || (z >= p.z_min && z <= p.z_max) {
                     let col = if same { flat } else {
                         let v: [f32; 4] = [0.0; 4]
@@ -686,6 +710,7 @@ pub fn triangle(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b0: Vert, c0: Ve
         rc += dcy
         y += 1
     }
+    drawn
 }
 
 /// The picture on screen as 480 x 272 RGBA bytes.
