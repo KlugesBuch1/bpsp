@@ -39,7 +39,7 @@ It prints what the program prints. `--buttons 4000` holds buttons down and `--ro
 | Graphics | 45 | 116 |
 | Everything else | 14 | 73 |
 
-Many of the others differ in a few lines, often about timing or errors no program makes. All but two of the 34 graphics samples of the [PSPSDK](https://github.com/pspdev/pspsdk) draw what they should: `font` needs Sony's fonts and `speed` only measures.
+Many of the others differ in a few lines, often about timing or errors no program makes. The graphics samples of the [PSPSDK](https://github.com/pspdev/pspsdk) look right to the eye, except `font`, which needs Sony's fonts. So do the demo [Suicide Barbie](https://github.com/theblacklotus/suicide-barbie) and [Apollo Save Tool](https://github.com/bucanero/apollo-psp).
 
 ## Limits
 
