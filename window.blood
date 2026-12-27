@@ -1,0 +1,278 @@
+/// The Windows front end: a window, the keyboard, a game pad and sound.
+namespace bpsp
+
+@target(os: "windows")
+pub shareable extern service User32 {
+    fn module(@ptr name: Option<[u16]>) -> u64 = "GetModuleHandleW"
+    fn address(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn register(class: WndClass) -> u16 = "RegisterClassW"
+    fn create(
+        ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, module: u64, param: u64,
+    ) -> u64 = "CreateWindowExW"
+    fn exists(window: u64) -> i32 = "IsWindow"
+    fn peek(mut msg: Msg, window: u64, from: u32, to: u32, how: u32) -> i32 = "PeekMessageW"
+    fn translate(msg: Msg) -> i32 = "TranslateMessage"
+    fn dispatch(msg: Msg) -> i64 = "DispatchMessageW"
+    fn key(code: i32) -> i16 = "GetAsyncKeyState"
+    fn focused() -> u64 = "GetForegroundWindow"
+    fn cursor(module: u64, name: u64) -> u64 = "LoadCursorW"
+    fn client(window: u64, mut r: Rect) -> i32 = "GetClientRect"
+    fn around(mut r: Rect, style: u32, menu: i32) -> i32 = "AdjustWindowRect"
+    fn dc(window: u64) -> u64 = "GetDC"
+    fn release(window: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn dpi_aware() -> i32 = "SetProcessDPIAware"
+    fn message(window: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW"
+    fn stock(what: i32) -> u64 = "GetStockObject"
+    fn stretch_mode(dc: u64, mode: i32) -> i32 = "SetStretchBltMode"
+    fn stretch(
+        dc: u64, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, @ptr bits: [u8], info: BitmapInfo, usage: u32, how: u32,
+    ) -> i32 = "StretchDIBits"
+    fn bars(dc: u64, x: i32, y: i32, w: i32, h: i32, how: u32) -> i32 = "PatBlt"
+    fn choose(mut o: OpenName) -> i32 = "GetOpenFileNameW"
+    fn pad(which: u32, mut s: PadState) -> u32 = "XInputGetState"
+    fn timer(ms: u32) -> u32 = "timeBeginPeriod"
+    fn sleep(ms: u32) = "Sleep"
+    fn wave_open(mut h: u64, device: u32, f: WaveFormat, callback: u64, data: u64, flags: u32) -> u32 = "waveOutOpen"
+    fn wave_prepare(h: u64, mut w: WaveHeader, size: u32) -> u32 = "waveOutPrepareHeader"
+    fn wave_write(h: u64, mut w: WaveHeader, size: u32) -> u32 = "waveOutWrite"
+    fn wave_reset(h: u64) -> u32 = "waveOutReset"
+    fn wave_close(h: u64) -> u32 = "waveOutClose"
+    /// Copies nothing when `len` is 0 and says where `to` lies.
+    fn place_of(@ptr mut to: [i16], from: u64, len: u64) -> u64 = "memcpy"
+    fn place_of_text(@ptr mut to: [u16], from: u64, len: u64) -> u64 = "memmove"
+}
+
+@repr(C) @derive(Copy)
+pub struct WndClass {
+    style: u32, proc: u64, class_extra: i32, window_extra: i32, module: u64, icon: u64, cursor: u64, back: u64, menu: u64, name: u64
+}
+@repr(C) @derive(Copy)
+pub struct Msg { window: u64 = 0, kind: u32 = 0, w: u64 = 0, l: i64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, extra: u32 = 0 }
+@repr(C) @derive(Copy)
+pub struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+@repr(C) @derive(Copy)
+pub struct BitmapInfo {
+    size: u32, w: i32, h: i32, planes: u16, bits: u16, compression: u32, bytes: u32, x_per_m: i32, y_per_m: i32, used: u32, important: u32
+}
+@repr(C) @derive(Copy)
+pub struct OpenName {
+    size: u32, owner: u64, module: u64, filter: u64, custom: u64, max_custom: u32, filter_index: u32, file: u64, max_file: u32,
+    title_file: u64, max_title: u32, initial: u64, title: u64, flags: u32, offset: u16, extension: u16, default: u64, data: u64, hook: u64,
+    template: u64, reserved: u64, reserved2: u32, flags_ex: u32
+}
+@repr(C) @derive(Copy)
+pub struct PadState { packet: u32 = 0, buttons: u16 = 0, left: u8 = 0, right: u8 = 0, x: i16 = 0, y: i16 = 0, rx: i16 = 0, ry: i16 = 0 }
+@repr(C) @derive(Copy)
+pub struct WaveFormat { tag: u16, channels: u16, rate: u32, bytes: u32, align: u16, bits: u16, extra: u16 }
+@repr(C) @derive(Copy)
+pub struct WaveHeader { data: u64, len: u32, recorded: u32 = 0, user: u64 = 0, flags: u32 = 0, loops: u32 = 0, next: u64 = 0, reserved: u64 = 0 }
+
+const SELECT: u32 = 0x1
+const START: u32 = 0x8
+const UP: u32 = 0x10
+const RIGHT: u32 = 0x20
+const DOWN: u32 = 0x40
+const LEFT: u32 = 0x80
+const L: u32 = 0x100
+const R: u32 = 0x200
+const TRIANGLE: u32 = 0x1000
+const CIRCLE: u32 = 0x2000
+const CROSS: u32 = 0x4000
+const SQUARE: u32 = 0x8000
+
+/// Virtual key codes and what they press.
+const KEYS: [(i32, u32); 12] = [
+    (0x26, UP), (0x28, DOWN), (0x25, LEFT), (0x27, RIGHT), ('Z', CROSS), ('X', CIRCLE), ('A', SQUARE), ('S', TRIANGLE),
+    ('Q', L), ('W', R), (0x20, START), ('V', SELECT),
+]
+/// The same for XInput buttons.
+const PAD: [(u32, u32); 12] = [
+    (0x1, UP), (0x2, DOWN), (0x4, LEFT), (0x8, RIGHT), (0x1000, CROSS), (0x2000, CIRCLE), (0x4000, SQUARE), (0x8000, TRIANGLE),
+    (0x100, L), (0x200, R), (0x10, START), (0x20, SELECT),
+]
+
+const STYLE: u32 = 0x10cf0000 // WS_OVERLAPPEDWINDOW, WS_VISIBLE
+const W: u64 = 480
+const H: u64 = 272
+/// Sound goes out in this many buffers; a picture's worth is 735 or 736 samples.
+const BUFFERS: u64 = 8
+const BUFFER_FRAMES: u64 = 1024
+
+/// Shows an error the way a program without a console has to.
+pub fn complain(text: str) needs { User32 } {
+    if std.os.target() is .Windows {
+        let _ = User32.message(0, std.sys.utf8_to_utf16_nul(text), std.sys.utf8_to_utf16_nul("bpsp"), 0x10)
+    }
+}
+
+/// Asks for a program to open; empty if the user cancels.
+pub fn choose_file() -> str needs { User32 } {
+    if !(std.os.target() is .Windows) { return "" }
+    let path: Vec<u16> = Vec.filled(4096, 0)
+    // Pairs of name and pattern, each ending in a zero, and another zero.
+    let filter: Vec<u16> = std.sys.utf8_to_utf16_nul("PSP programs\0*.pbp;*.elf;*.prx\0All files\0*.*\0")
+    let at = User32.place_of_text(mut path.items.slice_mut(0, 4096), 0, 0)
+    let pattern = User32.place_of_text(mut filter.items.slice_mut(0, filter.len()), 0, 0)
+    let o = OpenName {
+        size: 152, owner: 0, module: 0, filter: pattern, custom: 0, max_custom: 0, filter_index: 1, file: at, max_file: 4096, title_file: 0,
+        max_title: 0, initial: 0, title: 0, flags: 0x1800 | 0x8, offset: 0, extension: 0, default: 0, data: 0, hook: 0, template: 0,
+        reserved: 0, reserved2: 0, flags_ex: 0,
+    }
+    let ok = User32.choose(mut o) != 0
+    keep(filter)
+    if !ok { return "" }
+    let n = 0u64
+    while n < path.len() && path[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(path.view_of()[0..n])
+}
+
+/// Holds on to memory that Windows only knows the address of.
+priv fn keep<T>(_v: T) {}
+
+/// Runs `e` in a window until the program ends or the user closes it. `save` runs about once a second and at the end.
+pub fn play(mut e: Emu, title: str, dir: str) needs { User32, std.sys.Fs, std.sys.Stdio } {
+    if !(std.os.target() is .Windows) { return }
+    let _ = User32.dpi_aware()
+    let _ = User32.timer(1)
+    let module = User32.module(.None)
+    let name = std.sys.utf8_to_utf16_nul("bpsp")
+    let user32 = User32.module(.Some(std.sys.utf8_to_utf16_nul("user32.dll")))
+    let class = WndClass {
+        style: 0, proc: User32.address(user32, c"DefWindowProcW"), class_extra: 0, window_extra: 0, module, icon: 0, cursor: User32.cursor(0, 32512),
+        back: User32.stock(4), menu: 0, name: User32.place_of_text(mut name.items.slice_mut(0, name.len()), 0, 0),
+    }
+    let _ = User32.register(class)
+    let r = Rect { left: 0, top: 0, right: 960, bottom: 544 }
+    let _ = User32.around(mut r, STYLE, 0)
+    let shown = std.sys.utf8_to_utf16_nul("$title - bpsp")
+    // -2147483648 lets Windows choose the place.
+    let window = User32.create(0, name, shown, STYLE, -2147483648, -2147483648, r.right - r.left, r.bottom - r.top, 0, 0, module, 0)
+    if window == 0 {
+        complain("Windows could not open a window.")
+        return
+    }
+
+    let sound = 0u64
+    let format = WaveFormat { tag: 1, channels: 2, rate: 44100, bytes: 176400, align: 4, bits: 16, extra: 0 }
+    // -1 is the default device. Without one the program plays on in silence.
+    if User32.wave_open(mut sound, 0xffffffff, format, 0, 0, 0) != 0 { sound = 0 }
+    let samples: Vec<i16> = Vec.filled(BUFFERS * BUFFER_FRAMES * 2, 0)
+    let place = User32.place_of(mut samples.items.slice_mut(0, 2), 0, 0)
+    let headers: Vec<WaveHeader> = [WaveHeader { data: place + i * BUFFER_FRAMES * 4, len: 0 } for i in 0..BUFFERS]
+    if sound != 0 { for i in 0..BUFFERS {
+        headers[i].len = (BUFFER_FRAMES * 4).to_u32()
+        let _ = User32.wave_prepare(sound, mut headers[i], 48)
+        // Not queued yet, so free.
+        headers[i].flags = headers[i].flags | 1
+    } }
+
+    let pixels: Vec<u8> = Vec.filled(W * H * 4, 0)
+    let info = BitmapInfo { size: 40, w: 480, h: -272, planes: 1, bits: 32, compression: 0, bytes: 0, x_per_m: 0, y_per_m: 0, used: 0, important: 0 }
+    let next = std.perf.now_ns()
+    let frame = 0u64
+    let pad = PadState {}
+    let has_pad = false
+    while !e.exited && User32.exists(window) != 0 {
+        let msg = Msg {}
+        while User32.peek(mut msg, 0, 0, 0, 1) != 0 {
+            let _ = User32.translate(msg)
+            let _ = User32.dispatch(msg)
+        }
+        let focused = User32.focused() == window
+        // Looking for a pad that is not there is slow.
+        if has_pad || frame % 60 == 0 { has_pad = User32.pad(0, mut pad) == 0 }
+        read_input(mut e, focused, if focused && has_pad { pad } else { PadState {} })
+        let fast = focused && down(0x09)
+
+        e.run_frame()
+        frame += 1
+        let _ = try std.sys.Stdio.write_out(e.out)
+        e.out.clear()
+
+        if !fast || frame % 8 == 0 {
+            e.screen(mut pixels.items.slice_mut(0, W * H * 4), true)
+            show(window, pixels, info)
+        }
+        if sound != 0 && !fast {
+            let playing = 0u64
+            for h in headers { if std.u32.black_box(h.flags) & 1 == 0 { playing += 1 } }
+            // The sound card's clock is not this one: follow it, so that the queue neither runs dry nor grows.
+            if playing < 3 && next > 2000000 { next -= 2000000 } else if playing > 5 { next += 2000000 }
+            // Two buffers of silence first, so that a late frame does not leave a gap.
+            let silent = if playing == 0 { 2u64 } else { 0 }
+            for i in 0..BUFFERS {
+                if std.u32.black_box(headers[i].flags) & 1 == 0 { continue }
+                let at = i * BUFFER_FRAMES * 2
+                let n = BUFFER_FRAMES.to_u32()
+                if silent > 0 { for k in 0..BUFFER_FRAMES * 2 { samples[at + k] = 0 } } else {
+                    n = e.take_audio(mut samples.items.slice_mut(at, at + BUFFER_FRAMES * 2))
+                    if n == 0 { break }
+                }
+                headers[i].len = n * 4
+                headers[i].flags = headers[i].flags & ~1
+                let _ = User32.wave_write(sound, mut headers[i], 48)
+                if silent == 0 { break }
+                silent -= 1
+            }
+        } else { e.audio.skip() }
+        if frame % 60 == 0 { save_files(mut e.io, dir) }
+
+        // Real time: 59.94 frames a second, without hurrying to catch up after a long stop.
+        next += FRAME_US * 1000
+        let now = std.perf.now_ns()
+        if fast || now > next + 100000000 { next = now }
+        while !fast && std.perf.now_ns() < next { User32.sleep(1) }
+    }
+    save_files(mut e.io, dir)
+    if sound != 0 {
+        let _ = User32.wave_reset(sound)
+        let _ = User32.wave_close(sound)
+    }
+    keep(samples)
+    keep(headers)
+}
+
+priv fn down(key: i32) -> bool needs { User32 } { std.os.target() is .Windows && User32.key(key) < 0 }
+
+/// The value of a stick axis: 0 to 255, 128 in the middle.
+pub fn axis(v: i16, less: bool, more: bool) -> u32 {
+    if less != more { return if less { 0 } else { 255 } }
+    // XInput's own dead zone for the left stick.
+    if v > -7849 && v < 7849 { 128 } else { ((v.to_i32() + 32768) >> 8).to_u32() }
+}
+
+priv fn read_input(mut e: Emu, focused: bool, pad: PadState) needs { User32 } {
+    let b = 0u32
+    if focused { for k in KEYS { if down(k.0) { b = b | k.1 } } }
+    for k in PAD { if pad.buttons.to_u32() & k.0 != 0 { b = b | k.1 } }
+    if pad.left > 30 { b = b | L }
+    if pad.right > 30 { b = b | R }
+    e.buttons = b
+    // Up is positive on the pad and 0 on the PSP.
+    let y = if pad.y == -32768 { 32767 } else { -pad.y }
+    e.stick = (axis(pad.x, focused && down('J'), focused && down('L')), axis(y, focused && down('I'), focused && down('K')))
+}
+
+/// Draws the picture as large as fits, with black bars around it.
+priv fn show(window: u64, pixels: Vec<u8>, info: BitmapInfo) needs { User32 } {
+    if !(std.os.target() is .Windows) { return }
+    let r = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    if User32.client(window, mut r) == 0 || r.right <= 0 || r.bottom <= 0 { return }
+    let w = std.num.min(r.right, r.bottom * 480 / 272)
+    let h = std.num.min(r.bottom, r.right * 272 / 480)
+    let x = (r.right - w) / 2
+    let y = (r.bottom - h) / 2
+    let dc = User32.dc(window)
+    if x > 0 {
+        let _ = User32.bars(dc, 0, 0, x, r.bottom, 0x42)
+        let _ = User32.bars(dc, x + w, 0, r.right - x - w, r.bottom, 0x42)
+    }
+    if y > 0 {
+        let _ = User32.bars(dc, 0, 0, r.right, y, 0x42)
+        let _ = User32.bars(dc, 0, y + h, r.right, r.bottom - y - h, 0x42)
+    }
+    // Whole multiples stay sharp, other sizes are smoothed.
+    let _ = User32.stretch_mode(dc, if w % 480 == 0 { 3 } else { 4 })
+    let _ = User32.stretch(dc, x, y, w, h, 0, 0, 480, 272, pixels, info, 0, 0x00cc0020)
+    let _ = User32.release(window, dc)
+}
