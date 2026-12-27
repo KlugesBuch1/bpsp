@@ -7,7 +7,7 @@ pub enum Stop {
     None
     /// `syscall code`: `pc` already points past it.
     Syscall { code: u32 }
-    /// `break`, or an instruction that does not exist, at `pc`.
+    /// `break`, an instruction that does not exist, or a jump out of memory, at `pc`.
     Fault { pc: u32, op: u32 }
 }
 
@@ -187,10 +187,10 @@ priv fn special(mut c: Cpu, op: u32, at: u32) {
         0x04 => set(mut c, rd, t << (s & 31))
         0x06 => set(mut c, rd, if (op >> 6) & 1 == 1 { t.rotate_right(s & 31) } else { t >> (s & 31) })
         0x07 => set(mut c, rd, (t.to_i32() >> (s & 31).to_i32()).to_u32())
-        0x08 => c.npc = s
+        0x08 => jump_to(mut c, s, at, op)
         0x09 => {
             set(mut c, rd, at + 8)
-            c.npc = s
+            jump_to(mut c, s, at, op)
         }
         0x0a => if t == 0 { set(mut c, rd, s) }
         0x0b => if t != 0 { set(mut c, rd, s) }
@@ -241,6 +241,13 @@ priv fn special(mut c: Cpu, op: u32, at: u32) {
         0x2f => set_hilo(mut c, hilo(c) - s.to_u64() * t.to_u64())
         _ => c.stop = .Fault { pc: at, op }
     }
+}
+
+/// The CPU ignores the low bits of a target.
+@inline
+priv fn jump_to(mut c: Cpu, to: u32, at: u32, op: u32) {
+    c.npc = to & 0xfffffffc
+    if !mapped(to) { c.stop = .Fault { pc: at, op } }
 }
 
 @inline
