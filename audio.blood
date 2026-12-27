@@ -56,6 +56,13 @@ pub fn Emu.play(mut e: Emu, c: u64, buf: u32, left: u32, right: u32) -> u64 {
     start
 }
 
+/// Drops what is mixed, for a host that has no use for it.
+@overflow(wrap)
+pub fn Audio.skip(mut a: Audio) {
+    a.at += a.mix.len() / 2
+    a.mix.clear()
+}
+
 /// Moves the frames due by now into `out`, as many as fit, clipped to 16 bits. Returns how many.
 @overflow(wrap)
 pub fn Emu.take_audio(mut e: Emu, mut out: [i16]) -> u32 {

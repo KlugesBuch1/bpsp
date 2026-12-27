@@ -387,7 +387,6 @@ priv fn blended(p: Pipe, s: u32, d: u32) -> u32 {
     out
 }
 
-@overflow(wrap)
 priv fn logic(op: u32, s: u32, d: u32) -> u32 {
     let r = match op {
         0 => 0u32
@@ -713,15 +712,16 @@ pub fn triangle(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b0: Vert, c0: Ve
     drawn
 }
 
-/// The picture on screen as 480 x 272 RGBA bytes.
+/// The picture on screen as 480 x 272 pixels of red, green, blue and 255, or blue first.
 @overflow(wrap)
-pub fn Emu.screen(e: Emu, mut out: [u8]) {
+pub fn Emu.screen(e: Emu, mut out: [u8], blue_first: bool) {
     let i = 0u64
     for y in 0u32..272 {
         for x in 0u32..480 {
             if i + 4 > out.len() { return }
             let n = y * e.fb_width + x
             let c = if e.fb == 0 { 0 } else if e.fb_format == 3 { e.mem.r32(e.fb + n * 4) } else { expand(e.mem.r16(e.fb + n * 2), e.fb_format) }
+            let c = if blue_first { (c & 0xff00) | ((c >> 16) & 0xff) | ((c & 0xff) << 16) } else { c }
             out[i] = c.to_u8()
             out[i + 1] = (c >> 8).to_u8()
             out[i + 2] = (c >> 16).to_u8()

@@ -1,7 +1,12 @@
 /// The file system the program sees: files the host put in memory, on any of the PSP's devices.
 namespace bpsp
 
-pub struct File { pub path: str, pub data: Vec<u8> }
+pub struct File {
+    pub path: str
+    pub data: Vec<u8>
+    /// The program changed it and the host has not saved it yet.
+    pub dirty: bool = false
+}
 
 pub struct Open {
     pub fd: u32
@@ -56,7 +61,6 @@ pub fn Io.resolve(io: Io, p: str) -> str {
 pub fn part(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
 
 /// Memory sticks are FAT: names match in any case.
-@overflow(wrap)
 priv fn same(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
 
 @overflow(wrap)
@@ -127,9 +131,12 @@ pub fn Io.open_file(mut io: Io, path: str, flags: u32) -> u32 {
         while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
         let dir = if cut > 0 && part(path, 0, cut).ends_with(":/") { part(path, 0, cut) } else { part(path, 0, std.num.max(cut, 1) - 1) }
         if !io.is_dir(dir) && !path.starts_with("host") { return E_NOENT }
-        io.files.push(File { path: path.clone(), data: [] })
+        io.files.push(File { path: path.clone(), data: [], dirty: true })
     } else if flags & 0x0a00 == 0x0a00 { return E_EXIST }
-    if flags & 0x400 != 0 && flags & 2 != 0 { if io.find(path) is .Some(i) { io.files[i].data.clear() } }
+    if flags & 0x400 != 0 && flags & 2 != 0 { if io.find(path) is .Some(i) {
+        io.files[i].data.clear()
+        io.files[i].dirty = true
+    } }
     let fd = io.next_fd
     io.next_fd += 1
     io.open.push(Open { fd, path, at: 0, flags, list: .None, pending: .None })
@@ -156,7 +163,6 @@ pub fn Io.close(mut io: Io, fd: u32) -> u32 {
     if io.open.len() == n { E_BADF } else { 0 }
 }
 
-@overflow(wrap)
 pub fn Io.remove(mut io: Io, path: str) -> u32 {
     let path = io.resolve(path)
     let .Some(i) = io.find(path) else { return E_NOENT }
@@ -197,6 +203,7 @@ pub fn Io.rename(mut io: Io, from: str, to: str) -> u32 {
     if io.find(b) is .Some(_) { return E_EXIST }
     let .Some(i) = io.find(a) else { return E_NOENT }
     io.files[i].path = b
+    io.files[i].dirty = true
     0
 }
 
@@ -235,6 +242,7 @@ pub fn Emu.io_write(mut e: Emu, fd: u32, at: u32, n: u32) -> u32 {
     if to + len > size { e.io.files[f].data.resize_u8(to + len, 0) }
     let _ = std.slice.copy_bytes(mut e.io.files[f].data.items.slice_mut(to, to + len), src)
     e.io.open[h].at = to + len
+    e.io.files[f].dirty = true
     n
 }
 
