@@ -1,0 +1,960 @@
+/// The graphics engine's front half: display lists, registers, vertex decoding, transform and
+/// lighting. `raster.blood` draws what comes out.
+namespace bpsp
+
+@derive(Copy, Eq)
+pub enum ListState { Queued, Stalled, Paused, Done }
+
+@derive(Copy)
+pub struct GeList {
+    pub id: u32
+    pub pc: u32
+    pub stall: u32
+    pub cb: u32
+    pub state: ListState
+    /// Return address and OFFSET register of each CALL.
+    pub stack: [(u32, u32); 8]
+    pub depth: u32
+    /// The argument of the last SIGNAL or FINISH, for the END after it.
+    pub last: u32
+    pub signal: u32
+}
+
+@derive(Copy)
+pub struct GeCallback {
+    pub on: bool = false
+    pub signal: u32 = 0
+    pub signal_arg: u32 = 0
+    pub finish: u32 = 0
+    pub finish_arg: u32 = 0
+}
+
+pub struct Ge {
+    /// The 24-bit argument of the last command of each kind.
+    pub reg: [u32; 256]
+    pub bones: [f32; 96]
+    pub world: [f32; 12]
+    pub view: [f32; 12]
+    pub proj: [f32; 16]
+    pub texm: [f32; 12]
+    pub clut: [u8; 1024]
+    pub vaddr: u32
+    pub iaddr: u32
+    pub offset: u32
+    pub lists: Vec<GeList>
+    pub callbacks: [GeCallback; 16]
+    pub translation: u32
+    pub next_id: u32
+    pub busy: bool
+    /// Result of the last BBOX: something may be visible.
+    pub visible: bool
+    pub prims: u64
+}
+
+pub fn Ge.new() -> Ge {
+    Ge {
+        reg: [0; 256], bones: [0.0; 96], world: [0.0; 12], view: [0.0; 12], proj: [0.0; 16], texm: [0.0; 12], clut: [0; 1024],
+        vaddr: 0, iaddr: 0, offset: 0, lists: [], callbacks: [GeCallback {}; 16], translation: 0x400, next_id: 0,
+        busy: false, visible: true, prims: 0,
+    }
+}
+
+/// A 24-bit float argument.
+@inline
+@overflow(wrap)
+priv fn Ge.f(g: Ge, r: u64) -> f32 { std.f32.from_bits(g.reg[r] << 8) }
+@inline
+pub fn Ge.on(g: Ge, r: u64) -> bool { g.reg[r] & 1 != 0 }
+
+// Lists.
+
+priv fn Ge.list(g: Ge, id: u32) -> Option<u64> {
+    for i in 0..g.lists.len() { if g.lists[i].id == id { return .Some(i) } }
+    .None
+}
+
+@overflow(wrap)
+pub fn Emu.ge_enqueue(mut e: Emu, addr: u32, stall: u32, cb: u32, args: u32, head: bool) -> u32 {
+    if !e.mem.ok(addr) || addr & 3 != 0 { return 0x80000103 }
+    // Finished lists are kept so that a program can still ask about them.
+    while e.ge.lists.len() > 63 {
+        let .Some(i) = e.ge.lists.find_index({ l => l.state == .Done }) else { return 0x80000022 }
+        let _ = try e.ge.lists.remove(i)
+    }
+    e.ge.next_id += 1
+    let id = 0x35000000 | (e.ge.next_id & 0xffffff)
+    let l = GeList {
+        id, pc: addr & 0x0fffffff, stall: stall & 0x0fffffff, cb, state: .Queued, stack: [(0, 0); 8], depth: 0, last: 0, signal: 0,
+    }
+    if args != 0 && e.mem.r32(args) >= 8 && e.mem.r32(args + 4) != 0 { e.ge_restore(e.mem.r32(args + 4)) }
+    if head { let _ = try e.ge.lists.insert(0, l) } else { e.ge.lists.push(l) }
+    e.ge_run()
+    id
+}
+
+pub fn Emu.ge_dequeue(mut e: Emu, id: u32) -> u32 {
+    let .Some(i) = e.ge.list(id) else { return 0x80000100 }
+    if e.ge.lists[i].state == .Done { return 0x80000100 }
+    let _ = try e.ge.lists.remove(i)
+    0
+}
+
+pub fn Emu.ge_stall(mut e: Emu, id: u32, stall: u32) -> u32 {
+    let .Some(i) = e.ge.list(id) else { return 0x80000100 }
+    if e.ge.lists[i].state == .Done { return 0x80000020 }
+    e.ge.lists[i].stall = stall & 0x0fffffff
+    e.ge_run()
+    0
+}
+
+priv fn sync_code(s: ListState) -> u32 {
+    match s {
+        .Done => 0
+        .Queued => 1
+        .Stalled => 3
+        .Paused => 4
+    }
+}
+
+pub fn Emu.ge_list_sync(mut e: Emu, id: u32, mode: u32) -> u32 {
+    let .Some(i) = e.ge.list(id) else { return 0x80000100 }
+    if mode > 1 { return 0x80000107 }
+    if mode == 1 { sync_code(e.ge.lists[i].state) } else { 0 }
+}
+
+pub fn Emu.ge_draw_sync(mut e: Emu, mode: u32) -> u32 {
+    if mode > 1 { return 0x80000107 }
+    if mode == 1 {
+        for l in e.ge.lists { if l.state != .Done { return sync_code(l.state) } }
+        return 0
+    }
+    e.ge.lists.retain { l => l.state != .Done }
+    0
+}
+
+pub fn Emu.ge_break(mut e: Emu, mode: u32) -> u32 {
+    if mode > 1 { return 0x80000107 }
+    if mode == 1 {
+        e.ge.lists.clear()
+        return 0
+    }
+    for i in 0..e.ge.lists.len() {
+        if e.ge.lists[i].state != .Done {
+            e.ge.lists[i].state = .Paused
+            return e.ge.lists[i].id
+        }
+    }
+    0x80000020
+}
+
+pub fn Emu.ge_continue(mut e: Emu) -> u32 {
+    for i in 0..e.ge.lists.len() { if e.ge.lists[i].state == .Paused { e.ge.lists[i].state = .Queued } }
+    e.ge_run()
+    0
+}
+
+/// Runs queued lists in order until one stalls, pauses or none are left.
+pub fn Emu.ge_run(mut e: Emu) {
+    if e.ge.busy { return }
+    e.ge.busy = true
+    let i = 0u64
+    while i < e.ge.lists.len() {
+        if e.ge.lists[i].state == .Done { i += 1; continue }
+        if e.ge.lists[i].state == .Paused { break }
+        let l = e.ge.lists[i]
+        l.state = .Queued
+        e.ge_list(mut l)
+        e.ge.lists[i] = l
+        if l.state != .Done { break }
+        i += 1
+    }
+    e.ge.busy = false
+}
+
+@overflow(wrap)
+priv fn Emu.ge_callback(mut e: Emu, l: GeList, finish: bool) {
+    if l.cb >= 16 { return }
+    let c = e.ge.callbacks[l.cb.to_u64()]
+    if !c.on { return }
+    let gp = e.main_gp()
+    e.interrupt(Interrupt {
+        entry: if finish { c.finish } else { c.signal }, a0: l.last & 0xffff, a1: if finish { c.finish_arg } else { c.signal_arg },
+        a2: l.pc, gp, uid: 0,
+    })
+}
+
+@overflow(wrap)
+priv fn Emu.ge_list(mut e: Emu, mut l: GeList) {
+    // A list that never ends must not hang the emulator.
+    let left = 20000000u32
+    while left > 0 {
+        left -= 1
+        if l.stall != 0 && l.pc == l.stall {
+            l.state = .Stalled
+            return
+        }
+        let w = e.mem.r32(l.pc)
+        let cmd = w >> 24
+        let arg = w & 0xffffff
+        l.pc += 4
+        let base = (e.ge.reg[0x10] << 8) & 0x0f000000
+        match cmd {
+            0x00 => {}
+            0x01 => e.ge.vaddr = (e.ge.offset + (base | arg)) & 0x0fffffff
+            0x02 => e.ge.iaddr = (e.ge.offset + (base | arg)) & 0x0fffffff
+            0x04 => e.ge_prim(arg)
+            0x05 | 0x06 => e.ge_patch(arg, cmd == 0x06)
+            0x07 => e.ge_bbox(arg)
+            0x08 => l.pc = (e.ge.offset + (base | (arg & 0xfffffc))) & 0x0fffffff
+            0x09 => if !e.ge.visible { l.pc = (e.ge.offset + (base | (arg & 0xfffffc))) & 0x0fffffff }
+            0x0a => if l.depth < 8 {
+                l.stack[l.depth.to_u64()] = (l.pc, e.ge.offset)
+                l.depth += 1
+                l.pc = (e.ge.offset + (base | (arg & 0xfffffc))) & 0x0fffffff
+            }
+            0x0b => if l.depth > 0 {
+                l.depth -= 1
+                let (pc, off) = l.stack[l.depth.to_u64()]
+                l.pc = pc
+                e.ge.offset = off
+            }
+            0x0c => if e.ge_end(mut l, arg) { return }
+            0x0e => {
+                l.signal = 1
+                l.last = arg
+            }
+            0x0f => {
+                l.signal = 2
+                l.last = arg
+            }
+            0x13 => e.ge.offset = arg << 8
+            0x14 => e.ge.offset = l.pc - 4
+            0x2a => e.ge.reg[0x2a] = arg & 0x7f
+            0x2b => e.ge.load(0x2a, 96, .Bones, arg)
+            0x3a | 0x3c | 0x3e | 0x40 => e.ge.reg[cmd.to_u64()] = arg & 15
+            0x3b => e.ge.load(0x3a, 12, .World, arg)
+            0x3d => e.ge.load(0x3c, 12, .View, arg)
+            0x3f => e.ge.load(0x3e, 16, .Proj, arg)
+            0x41 => e.ge.load(0x40, 12, .Texture, arg)
+            0xc4 => {
+                e.ge.reg[0xc4] = arg
+                let src = (e.ge.reg[0xb0] & 0xfffff0) | ((e.ge.reg[0xb1] << 8) & 0x0f000000)
+                let n = std.num.min((arg & 0x3f) * 32, 1024)
+                let _ = std.slice.copy_bytes(mut e.ge.clut, e.mem.bytes(src, n))
+            }
+            0xea => {
+                e.ge.reg[0xea] = arg
+                e.ge_transfer(arg & 1 == 1)
+            }
+            _ => e.ge.reg[cmd.to_u64()] = arg
+        }
+    }
+    e.warn("A display list did not end")
+    l.state = .Done
+}
+
+/// END after a SIGNAL or FINISH. True if the list stops here for now.
+@overflow(wrap)
+priv fn Emu.ge_end(mut e: Emu, mut l: GeList, arg: u32) -> bool {
+    let signal = l.signal
+    l.signal = 0
+    if signal != 1 {
+        l.state = .Done
+        if signal == 2 { e.ge_callback(l, true) }
+        return true
+    }
+    let target = ((l.last & 0xffff) << 16) | (arg & 0xffff)
+    match (l.last >> 16) & 0xff {
+        1 | 2 => {
+            e.ge_callback(l, false)
+            false
+        }
+        3 => {
+            e.ge_callback(l, false)
+            // The handler may call sceGeContinue; nothing else resumes the list.
+            l.state = .Paused
+            true
+        }
+        0x10 | 0x13 => {
+            l.pc = (if (l.last >> 16) & 0xff == 0x13 { l.pc - 8 + target } else { target }) & 0x0ffffffc
+            false
+        }
+        0x11 | 0x14 => {
+            if l.depth < 8 {
+                l.stack[l.depth.to_u64()] = (l.pc, e.ge.offset)
+                l.depth += 1
+                l.pc = (if (l.last >> 16) & 0xff == 0x14 { l.pc - 8 + target } else { target }) & 0x0ffffffc
+            }
+            false
+        }
+        0x12 => {
+            if l.depth > 0 {
+                l.depth -= 1
+                let (pc, off) = l.stack[l.depth.to_u64()]
+                l.pc = pc
+                e.ge.offset = off
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv enum Matrix { Bones, World, View, Proj, Texture }
+
+@overflow(wrap)
+priv fn Ge.load(mut g: Ge, counter: u64, len: u32, which: Matrix, arg: u32) {
+    let i = g.reg[counter]
+    if i >= len { return }
+    g.reg[counter] = i + 1
+    let v = std.f32.from_bits(arg << 8)
+    let k = i.to_u64()
+    match which {
+        .Bones => g.bones[k] = v
+        .World => g.world[k] = v
+        .View => g.view[k] = v
+        .Proj => g.proj[k] = v
+        .Texture => g.texm[k] = v
+    }
+}
+
+@overflow(wrap)
+pub fn Emu.ge_get_matrix(mut e: Emu, which: u32, at: u32) -> u32 {
+    if which > 11 { return 0x80000102 }
+    let n = if which == 10 { 16u32 } else { 12 }
+    for i in 0..n {
+        let k = i.to_u64()
+        let v = match which {
+            8 => e.ge.world[k]
+            9 => e.ge.view[k]
+            10 => e.ge.proj[k]
+            11 => e.ge.texm[k]
+            _ => e.ge.bones[(which * 12 + i).to_u64()]
+        }
+        e.mem.w32(at + i * 4, v.to_bits() >> 8)
+    }
+    0
+}
+
+/// The context is opaque to programs: registers, then addresses, then matrices.
+@overflow(wrap)
+pub fn Emu.ge_save(mut e: Emu, at: u32) -> u32 {
+    for i in 0u32..256 { e.mem.w32(at + i * 4, e.ge.reg[i.to_u64()]) }
+    let p = at + 1024
+    e.mem.w32(p, e.ge.vaddr)
+    e.mem.w32(p + 4, e.ge.iaddr)
+    e.mem.w32(p + 8, e.ge.offset)
+    p += 12
+    for v in e.ge.world { e.mem.w32(p, v.to_bits()); p += 4 }
+    for v in e.ge.view { e.mem.w32(p, v.to_bits()); p += 4 }
+    for v in e.ge.proj { e.mem.w32(p, v.to_bits()); p += 4 }
+    for v in e.ge.texm { e.mem.w32(p, v.to_bits()); p += 4 }
+    for v in e.ge.bones { e.mem.w32(p, v.to_bits()); p += 4 }
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.ge_restore(mut e: Emu, at: u32) -> u32 {
+    for i in 0u32..256 { e.ge.reg[i.to_u64()] = e.mem.r32(at + i * 4) & 0xffffff }
+    let p = at + 1024
+    e.ge.vaddr = e.mem.r32(p)
+    e.ge.iaddr = e.mem.r32(p + 4)
+    e.ge.offset = e.mem.r32(p + 8)
+    p += 12
+    for i in 0u32..12 { e.ge.world[i.to_u64()] = e.mem.rf(p + i * 4) }
+    for i in 0u32..12 { e.ge.view[i.to_u64()] = e.mem.rf(p + 48 + i * 4) }
+    for i in 0u32..16 { e.ge.proj[i.to_u64()] = e.mem.rf(p + 96 + i * 4) }
+    for i in 0u32..12 { e.ge.texm[i.to_u64()] = e.mem.rf(p + 160 + i * 4) }
+    for i in 0u32..96 { e.ge.bones[i.to_u64()] = e.mem.rf(p + 208 + i * 4) }
+    0
+}
+
+/// Copies a rectangle of 16-bit or 32-bit pixels.
+@overflow(wrap)
+priv fn Emu.ge_transfer(mut e: Emu, wide: bool) {
+    let r = e.ge.reg
+    let bpp = if wide { 4u32 } else { 2 }
+    let src = (r[0xb2] & 0xfffff0) | ((r[0xb3] & 0xff0000) << 8)
+    let dst = (r[0xb4] & 0xfffff0) | ((r[0xb5] & 0xff0000) << 8)
+    let (sw, dw) = (r[0xb3] & 0x7f8, r[0xb5] & 0x7f8)
+    let (sx, sy) = (r[0xeb] & 0x3ff, (r[0xeb] >> 10) & 0x3ff)
+    let (dx, dy) = (r[0xec] & 0x3ff, (r[0xec] >> 10) & 0x3ff)
+    let (w, h) = ((r[0xee] & 0x3ff) + 1, ((r[0xee] >> 10) & 0x3ff) + 1)
+    for y in 0..h {
+        e.mem.move_bytes(dst + ((dy + y) * dw + dx) * bpp, src + ((sy + y) * sw + sx) * bpp, w * bpp)
+    }
+}
+
+// Vertices.
+
+@derive(Copy)
+pub struct Vec3 { pub x: f32, pub y: f32, pub z: f32 }
+
+/// A vertex as the program gave it, after morphing.
+@derive(Copy)
+priv struct Raw { pos: Vec3, n: Vec3, u: f32, v: f32, color: [f32; 4], w: [f32; 8] }
+
+/// Where each part of a vertex lies, from the VTYPE register.
+@derive(Copy)
+priv struct Layout { t: u32, weights: u32, tc: u32, col: u32, nrm: u32, pos: u32, size: u32, nw: u32, morphs: u32, through: bool }
+
+/// `at` rounded up to a multiple of `a`, a power of two or 0.
+@overflow(wrap)
+priv fn up(at: u32, a: u32) -> u32 { if a > 1 { (at + a - 1) & ~(a - 1) } else { at } }
+
+@overflow(wrap)
+priv fn layout(t: u32) -> Layout {
+    let sizes: [u32; 4] = [0, 1, 2, 4]
+    let ws = sizes[((t >> 9) & 3).to_u64()]
+    let ts = sizes[(t & 3).to_u64()]
+    let c = (t >> 2) & 7
+    let cs: u32 = if c == 7 { 4 } else if c >= 4 { 2 } else { 0 }
+    let ns = sizes[((t >> 5) & 3).to_u64()]
+    let ps = sizes[((t >> 7) & 3).to_u64()]
+    let nw = if ws == 0 { 0 } else { ((t >> 14) & 7) + 1 }
+    let tc = up(ws * nw, ts)
+    let col = up(tc + ts * 2, cs)
+    let nrm = up(col + cs, ns)
+    let pos = up(nrm + ns * 3, ps)
+    let big = std.num.max(std.num.max(ws, ts), std.num.max(cs, std.num.max(ns, ps)))
+    Layout {
+        t, weights: 0, tc, col, nrm, pos, size: up(pos + ps * 3, big), nw, morphs: ((t >> 18) & 7) + 1, through: (t >> 23) & 1 == 1,
+    }
+}
+
+/// One signed component: normalized unless a float.
+@inline
+@overflow(wrap)
+priv fn comp(m: Mem, a: u32, i: u32, fmt: u32) -> f32 {
+    match fmt {
+        1 => m.r8(a + i).to_i8().to_f32() / 128.0
+        2 => m.r16(a + i * 2).to_i16().to_f32() / 32768.0
+        3 => m.rf(a + i * 4)
+        _ => 0.0
+    }
+}
+
+/// One unsigned component, unscaled for `through` vertices.
+@inline
+@overflow(wrap)
+priv fn ucomp(m: Mem, a: u32, i: u32, fmt: u32, raw: bool) -> f32 {
+    match fmt {
+        1 => if raw { m.r8(a + i).to_f32() } else { m.r8(a + i).to_f32() / 128.0 }
+        2 => if raw { m.r16(a + i * 2).to_f32() } else { m.r16(a + i * 2).to_f32() / 32768.0 }
+        3 => m.rf(a + i * 4)
+        _ => 0.0
+    }
+}
+
+/// Expands a 16-bit pixel (0: 565, 1: 5551, 2: 4444) to 8888.
+@inline
+@overflow(wrap)
+pub fn expand(p: u32, fmt: u32) -> u32 {
+    match fmt {
+        0 => {
+            let (r, g, b) = (p & 31, (p >> 5) & 63, (p >> 11) & 31)
+            ((r << 3) | (r >> 2)) | (((g << 2) | (g >> 4)) << 8) | (((b << 3) | (b >> 2)) << 16) | 0xff000000
+        }
+        1 => {
+            let (r, g, b) = (p & 31, (p >> 5) & 31, (p >> 10) & 31)
+            ((r << 3) | (r >> 2)) | (((g << 3) | (g >> 2)) << 8) | (((b << 3) | (b >> 2)) << 16) | (if p & 0x8000 != 0 { 0xff000000 } else { 0 })
+        }
+        2 => ((p & 15) * 17) | (((p >> 4) & 15) * 17 << 8) | (((p >> 8) & 15) * 17 << 16) | (((p >> 12) & 15) * 17 << 24)
+        _ => p
+    }
+}
+
+@overflow(wrap)
+priv fn Emu.vertex(e: Emu, l: Layout, index: u32) -> Raw {
+    let v = Raw { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, n: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, u: 0.0, v: 0.0, color: [0.0; 4], w: [0.0; 8] }
+    let at = e.ge.vaddr + index * l.size * l.morphs
+    let t = l.t
+    for k in 0..l.morphs {
+        let a = at + k * l.size
+        let m = if l.morphs == 1 { 1.0 } else { e.ge.f(0x2c + k.to_u64()) }
+        for i in 0..l.nw { v.w[i.to_u64()] += ucomp(e.mem, a, i, (t >> 9) & 3, false) * m }
+        v.u += ucomp(e.mem, a + l.tc, 0, t & 3, l.through) * m
+        v.v += ucomp(e.mem, a + l.tc, 1, t & 3, l.through) * m
+        let c = (t >> 2) & 7
+        if c >= 4 {
+            let p = if c == 7 { e.mem.r32(a + l.col) } else { expand(e.mem.r16(a + l.col), c - 4) }
+            for i in 0u32..4 { v.color[i.to_u64()] += ((p >> (i * 8)) & 0xff).to_f32() * m }
+        }
+        let nf = (t >> 5) & 3
+        v.n.x += comp(e.mem, a + l.nrm, 0, nf) * m
+        v.n.y += comp(e.mem, a + l.nrm, 1, nf) * m
+        v.n.z += comp(e.mem, a + l.nrm, 2, nf) * m
+        let pf = (t >> 7) & 3
+        let p = a + l.pos
+        if l.through {
+            // Through vertices are screen coordinates; depth is unsigned.
+            match pf {
+                1 => {
+                    v.pos.x += e.mem.r8(p).to_i8().to_f32() * m
+                    v.pos.y += e.mem.r8(p + 1).to_i8().to_f32() * m
+                    v.pos.z += e.mem.r8(p + 2).to_f32() * m
+                }
+                2 => {
+                    v.pos.x += e.mem.r16(p).to_i16().to_f32() * m
+                    v.pos.y += e.mem.r16(p + 2).to_i16().to_f32() * m
+                    v.pos.z += e.mem.r16(p + 4).to_f32() * m
+                }
+                _ => {
+                    v.pos.x += e.mem.rf(p) * m
+                    v.pos.y += e.mem.rf(p + 4) * m
+                    v.pos.z += e.mem.rf(p + 8) * m
+                }
+            }
+        } else {
+            v.pos.x += comp(e.mem, p, 0, pf) * m
+            v.pos.y += comp(e.mem, p, 1, pf) * m
+            v.pos.z += comp(e.mem, p, 2, pf) * m
+        }
+    }
+    if (t >> 2) & 7 < 4 {
+        // No vertex color: the material's ambient color stands in.
+        let amb = e.ge.reg[0x55]
+        for i in 0u32..3 { v.color[i.to_u64()] = ((amb >> (i * 8)) & 0xff).to_f32() }
+        v.color[3] = (e.ge.reg[0x58] & 0xff).to_f32()
+    }
+    v
+}
+
+@inline
+priv fn mul43(m: [f32; 12], v: Vec3, w: f32) -> Vec3 {
+    Vec3 {
+        x: m[0] * v.x + m[3] * v.y + m[6] * v.z + m[9] * w,
+        y: m[1] * v.x + m[4] * v.y + m[7] * v.z + m[10] * w,
+        z: m[2] * v.x + m[5] * v.y + m[8] * v.z + m[11] * w,
+    }
+}
+@inline
+priv fn dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn norm(v: Vec3) -> Vec3 {
+    let n = dot(v, v).sqrt()
+    if n == 0.0 { Vec3 { x: 0.0, y: 0.0, z: 1.0 } } else { Vec3 { x: v.x / n, y: v.y / n, z: v.z / n } }
+}
+priv fn chan(c: u32, i: u64) -> f32 { ((c >> (i.to_u32() * 8)) & 0xff).to_f32() }
+
+/// How much normal `n` faces light `k`, from 0 to 1.
+priv fn Ge.mirror(g: Ge, k: u32, n: Vec3) -> f32 {
+    let i = 0x63 + (k & 3).to_u64() * 3
+    (1.0 + dot(norm(Vec3 { x: g.f(i), y: g.f(i + 1), z: g.f(i + 2) }), n)) * 0.5
+}
+
+/// Takes a vertex to clip space, lit and with its texture coordinates in texels.
+@overflow(wrap)
+priv fn Emu.shade(e: Emu, l: Layout, r: Raw) -> Vert {
+    let tw = (1u32 << std.num.min(e.ge.reg[0xb8] & 15, 9)).to_f32()
+    let th = (1u32 << std.num.min((e.ge.reg[0xb8] >> 8) & 15, 9)).to_f32()
+    let out = Vert { x: r.pos.x, y: r.pos.y, z: r.pos.z, w: 1.0, u: r.u, v: r.v, q: 1.0, c: r.color, s: [0.0; 4], fog: 1.0 }
+    if l.through { return out }
+    let pos = r.pos
+    let n = r.n
+    if l.nw > 0 {
+        let p = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        let q = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        for b in 0..l.nw.to_u64() {
+            let k = r.w[b]
+            if k == 0.0 { continue }
+            let m: [f32; 12] = [0.0; 12]
+            for i in 0u64..12 { m[i] = e.ge.bones[b * 12 + i] }
+            let a = mul43(m, pos, 1.0)
+            let c = mul43(m, n, 0.0)
+            p = Vec3 { x: p.x + a.x * k, y: p.y + a.y * k, z: p.z + a.z * k }
+            q = Vec3 { x: q.x + c.x * k, y: q.y + c.y * k, z: q.z + c.z * k }
+        }
+        pos = p
+        n = q
+    }
+    let world = mul43(e.ge.world, pos, 1.0)
+    if e.ge.reg[0x51] & 1 == 1 { n = Vec3 { x: -n.x, y: -n.y, z: -n.z } }
+    let has_n = (l.t >> 5) & 3 != 0
+    let wn = if has_n { norm(mul43(e.ge.world, n, 0.0)) } else { Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+    let eye = mul43(e.ge.view, world, 1.0)
+    let m = e.ge.proj
+    out.x = m[0] * eye.x + m[4] * eye.y + m[8] * eye.z + m[12]
+    out.y = m[1] * eye.x + m[5] * eye.y + m[9] * eye.z + m[13]
+    out.z = m[2] * eye.x + m[6] * eye.y + m[10] * eye.z + m[14]
+    out.w = m[3] * eye.x + m[7] * eye.y + m[11] * eye.z + m[15]
+    if e.ge.on(0x1f) { out.fog = std.num.clamp((eye.z + e.ge.f(0xcd)) * e.ge.f(0xce), 0.0, 1.0) }
+
+    match e.ge.reg[0xc0] & 3 {
+        1 => { // through the texture matrix
+            let src = match (e.ge.reg[0xc0] >> 8) & 3 {
+                0 => pos
+                1 => Vec3 { x: r.u, y: r.v, z: 0.0 }
+                2 => norm(n)
+                _ => n
+            }
+            let t = mul43(e.ge.texm, src, 1.0)
+            out.u = t.x * tw
+            out.v = t.y * th
+            out.q = t.z
+        }
+        2 => { // environment map: two lights' directions make the axes
+            out.u = e.ge.mirror(e.ge.reg[0xc1], wn) * tw
+            out.v = e.ge.mirror(e.ge.reg[0xc1] >> 8, wn) * th
+        }
+        _ => {
+            out.u = (r.u * e.ge.f(0x48) + e.ge.f(0x4a)) * tw
+            out.v = (r.v * e.ge.f(0x49) + e.ge.f(0x4b)) * th
+        }
+    }
+    if e.ge.on(0x17) { e.light(mut out, l, r, world, wn) }
+    out
+}
+
+@overflow(wrap)
+priv fn Emu.light(e: Emu, mut out: Vert, l: Layout, r: Raw, pos: Vec3, n: Vec3) {
+    let g = e.ge.reg
+    let mats: [[f32; 3]; 3] = [[0.0; 3]; 3]
+    let from_vertex = if (l.t >> 2) & 7 >= 4 { g[0x53] } else { 0 }
+    for k in 0u64..3 {
+        for i in 0u64..3 {
+            mats[k][i] = if (from_vertex >> k.to_u32()) & 1 == 1 { r.color[i] } else { chan(g[0x55 + k], i) }
+        }
+    }
+    let alpha = if from_vertex & 1 == 1 { r.color[3] } else { (g[0x58] & 0xff).to_f32() }
+    let c: [f32; 3] = [0.0; 3]
+    let s: [f32; 3] = [0.0; 3]
+    for i in 0u64..3 { c[i] = chan(g[0x54], i) + chan(g[0x5c], i) * mats[0][i] / 255.0 }
+    for k in 0u64..4 {
+        if !e.ge.on(0x18 + k) { continue }
+        let kind = g[0x5f + k]
+        let at = 0x63 + k * 3
+        let d = Vec3 { x: e.ge.f(at), y: e.ge.f(at + 1), z: e.ge.f(at + 2) }
+        let att: f32 = 1.0
+        let ty = (kind >> 8) & 3
+        if ty != 0 {
+            d = Vec3 { x: d.x - pos.x, y: d.y - pos.y, z: d.z - pos.z }
+            let len = dot(d, d).sqrt()
+            let ka = 0x7b + k * 3
+            let den = e.ge.f(ka) + e.ge.f(ka + 1) * len + e.ge.f(ka + 2) * len * len
+            att = if den == 0.0 { 1.0 } else { std.num.clamp(1.0 / den, 0.0, 1.0) }
+        }
+        d = norm(d)
+        if ty == 2 {
+            let sd = 0x6f + k * 3
+            let axis = norm(Vec3 { x: e.ge.f(sd), y: e.ge.f(sd + 1), z: e.ge.f(sd + 2) })
+            let cos = -dot(axis, d)
+            let cos = if dot(axis, axis) > 0.0 { cos } else { 0.0 }
+            att = if cos >= e.ge.f(0x8b + k) { att * std.num.max(cos, 0.0).pow(e.ge.f(0x87 + k)) } else { 0.0 }
+        }
+        let ndl = std.num.max(dot(n, d), 0.0)
+        let diff = if kind & 3 == 2 { if ndl > 0.0 { ndl.pow(e.ge.f(0x5b)) } else { 0.0 } } else { ndl }
+        for i in 0u64..3 {
+            c[i] += (chan(g[0x8f + k * 3], i) * mats[0][i] + chan(g[0x90 + k * 3], i) * mats[1][i] * diff) * att / 255.0
+        }
+        if kind & 3 == 1 && ndl > 0.0 {
+            let h = norm(Vec3 { x: d.x, y: d.y, z: d.z + 1.0 })
+            let ndh = dot(n, h)
+            if ndh > 0.0 {
+                let p = ndh.pow(e.ge.f(0x5b))
+                for i in 0u64..3 { s[i] += chan(g[0x91 + k * 3], i) * mats[2][i] * p * att / 255.0 }
+            }
+        }
+    }
+    let separate = g[0x5e] & 1 == 1
+    for i in 0u64..3 {
+        out.c[i] = std.num.clamp(if separate { c[i] } else { c[i] + s[i] }, 0.0, 255.0)
+        out.s[i] = if separate { std.num.clamp(s[i], 0.0, 255.0) } else { 0.0 }
+    }
+    out.c[3] = std.num.clamp(alpha * (g[0x5d] & 0xff).to_f32() / 255.0, 0.0, 255.0)
+}
+
+/// Clip space to the screen; false if it falls outside what the hardware can draw.
+@overflow(wrap)
+priv fn Emu.to_screen(e: Emu, l: Layout, mut v: Vert) -> bool {
+    if l.through { return true }
+    let iw = 1.0 / v.w
+    v.x = v.x * iw * e.ge.f(0x42) + e.ge.f(0x45) - (e.ge.reg[0x4c] & 0xffff).to_f32() / 16.0
+    v.y = v.y * iw * e.ge.f(0x43) + e.ge.f(0x46) - (e.ge.reg[0x4d] & 0xffff).to_f32() / 16.0
+    v.z = v.z * iw * e.ge.f(0x44) + e.ge.f(0x47)
+    v.w = iw
+    v.x.abs() < 4096.0 && v.y.abs() < 4096.0
+}
+
+@overflow(wrap)
+priv fn Emu.index(e: Emu, l: Layout, i: u32) -> u32 {
+    match (l.t >> 11) & 3 {
+        1 => e.mem.r8(e.ge.iaddr + i)
+        2 => e.mem.r16(e.ge.iaddr + i * 2)
+        3 => e.mem.r32(e.ge.iaddr + i * 4)
+        _ => i
+    }
+}
+
+@overflow(wrap)
+priv fn Emu.advance(mut e: Emu, l: Layout, n: u32) {
+    match (l.t >> 11) & 3 {
+        0 => e.ge.vaddr += n * l.size * l.morphs
+        1 => e.ge.iaddr += n
+        2 => e.ge.iaddr += n * 2
+        _ => e.ge.iaddr += n * 4
+    }
+}
+
+@overflow(wrap)
+priv fn Emu.ge_prim(mut e: Emu, arg: u32) {
+    let kind = (arg >> 16) & 7
+    let n = arg & 0xffff
+    if n == 0 { return }
+    e.ge.prims += 1
+    let l = layout(e.ge.reg[0x12])
+    let vs: Vec<Vert> = Vec.with_capacity(n.to_u64())
+    for i in 0..n { vs.push(e.shade(l, e.vertex(l, e.index(l, i)))) }
+    e.advance(l, n)
+    e.draw(l, kind, vs)
+}
+
+/// Assembles primitives: 0 points, 1 lines, 2 line strip, 3 triangles, 4 strip, 5 fan, 6 sprites.
+@overflow(wrap)
+priv fn Emu.draw(mut e: Emu, l: Layout, kind: u32, vs: Vec<Vert>) {
+    let n = vs.len()
+    let p = Pipe.new(e.ge, l.through)
+    match kind {
+        0 => for i in 0..n {
+            let v = vs[i]
+            if v.w > 0.0 && e.to_screen(l, mut v) { point(mut e.mem, e.ge.clut, p, v) }
+        }
+        1 | 2 => {
+            let i = 0u64
+            while i + 1 < n {
+                e.line(l, p, vs[i], vs[i + 1])
+                i += if kind == 1 { 2 } else { 1 }
+            }
+        }
+        3 => {
+            let i = 0u64
+            while i + 2 < n {
+                e.triangle(l, p, vs[i], vs[i + 1], vs[i + 2])
+                i += 3
+            }
+        }
+        4 => for i in 2u64..std.num.max(n, 2) {
+            // The provoking vertex, last, keeps its place whichever way the triangle turns.
+            if i & 1 == 0 { e.triangle(l, p, vs[i - 2], vs[i - 1], vs[i]) } else { e.triangle(l, p, vs[i - 1], vs[i - 2], vs[i]) }
+        }
+        5 => for i in 2u64..std.num.max(n, 2) { e.triangle(l, p, vs[0], vs[i - 1], vs[i]) }
+        6 => {
+            let i = 0u64
+            while i + 1 < n {
+                let a = vs[i]
+                let b = vs[i + 1]
+                if a.w > 0.0 && b.w > 0.0 && e.to_screen(l, mut a) && e.to_screen(l, mut b) { sprite(mut e.mem, e.ge.clut, p, a, b) }
+                i += 2
+            }
+        }
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+priv fn Emu.line(mut e: Emu, l: Layout, p: Pipe, a: Vert, b: Vert) {
+    let a = a
+    let b = b
+    if !l.through {
+        let (da, db) = (a.z + a.w, b.z + b.w)
+        if da < 0.0 && db < 0.0 { return }
+        if da < 0.0 { a = mix(a, b, da / (da - db)) } else if db < 0.0 { b = mix(a, b, da / (da - db)) }
+        if a.w <= 0.0 || b.w <= 0.0 { return }
+    }
+    if e.to_screen(l, mut a) && e.to_screen(l, mut b) { line(mut e.mem, e.ge.clut, p, a, b) }
+}
+
+/// Clips against the near plane, then culls and draws.
+@overflow(wrap)
+priv fn Emu.triangle(mut e: Emu, l: Layout, p: Pipe, a: Vert, b: Vert, c: Vert) {
+    if l.through {
+        e.flat(l, p, a, b, c, c)
+        return
+    }
+    let da = a.z + a.w
+    let db = b.z + b.w
+    let dc = c.z + c.w
+    if da >= 0.0 && db >= 0.0 && dc >= 0.0 {
+        e.flat(l, p, a, b, c, c)
+        return
+    }
+    let vs: [Vert; 3] = [a, b, c]
+    let ds: [f32; 3] = [da, db, dc]
+    let poly: [Vert; 4] = [a; 4]
+    let n = 0u64
+    for i in 0u64..3 {
+        let j = (i + 1) % 3
+        if ds[i] >= 0.0 && n < 4 { poly[n] = vs[i]; n += 1 }
+        if (ds[i] >= 0.0) != (ds[j] >= 0.0) && n < 4 { poly[n] = mix(vs[i], vs[j], ds[i] / (ds[i] - ds[j])); n += 1 }
+    }
+    if n < 3 { return }
+    for i in 1..n - 1 { e.flat(l, p, poly[0], poly[i], poly[i + 1], c) }
+}
+
+/// Draws one clipped triangle; `last` gives the color of flat shading.
+@overflow(wrap)
+priv fn Emu.flat(mut e: Emu, l: Layout, p: Pipe, a: Vert, b: Vert, c: Vert, last: Vert) {
+    let a = a
+    let b = b
+    let c = c
+    if !l.through && (a.w <= 0.0 || b.w <= 0.0 || c.w <= 0.0) { return }
+    if !e.to_screen(l, mut a) || !e.to_screen(l, mut b) || !e.to_screen(l, mut c) { return }
+    if !p.smooth {
+        a.c = last.c
+        b.c = last.c
+        c.c = last.c
+        a.s = last.s
+        b.s = last.s
+        c.s = last.s
+    }
+    triangle(mut e.mem, e.ge.clut, p, a, b, c)
+}
+
+/// BBOX: remembers whether the box's corners are all outside one side of the view.
+@overflow(wrap)
+priv fn Emu.ge_bbox(mut e: Emu, arg: u32) {
+    let l = layout(e.ge.reg[0x12])
+    let n = arg & 0xffff
+    e.ge.visible = true
+    if n == 0 || l.through { return }
+    let outside = 63u32
+    for i in 0..n {
+        let v = e.shade(l, e.vertex(l, e.index(l, i)))
+        let m = 0u32
+        if v.x < -v.w { m = m | 1 }
+        if v.x > v.w { m = m | 2 }
+        if v.y < -v.w { m = m | 4 }
+        if v.y > v.w { m = m | 8 }
+        if v.z < -v.w { m = m | 16 }
+        if v.z > v.w { m = m | 32 }
+        outside = outside & m
+    }
+    e.ge.visible = outside == 0
+    e.advance(l, n)
+}
+
+// Curved surfaces: evaluated at the grid the PATCHDIVISION register asks for.
+
+priv fn bernstein(t: f32) -> [f32; 4] {
+    let s = 1.0 - t
+    [s * s * s, 3.0 * t * s * s, 3.0 * t * t * s, t * t * t]
+}
+
+/// Knots of a cubic B-spline over `n` control points, open at the ends `edge` names.
+priv fn knots(n: u64, edge: u32) -> Vec<f32> {
+    let k: Vec<f32> = []
+    for i in 0..n + 4 { k.push(i.to_f32() - 3.0) }
+    if edge & 1 != 0 { for i in 0u64..3 { k[i] = 0.0 } }
+    if edge & 2 != 0 { for i in n + 1..n + 4 { k[i] = (n - 3).to_f32() } }
+    k
+}
+
+/// The four B-spline weights in span `i` at `t`.
+priv fn bspline(k: Vec<f32>, i: u64, t: f32) -> [f32; 4] {
+    let w: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    for d in 1u64..4 {
+        let saved: f32 = 0.0
+        for r in 0..d {
+            let right = k[i + r + 1]
+            let left = k[i + 1 + r - d]
+            let den = right - left
+            let x = if den == 0.0 { 0.0 } else { w[r] / den }
+            w[r] = saved + (right - t) * x
+            saved = (t - left) * x
+        }
+        w[d] = saved
+    }
+    w
+}
+
+@overflow(wrap)
+priv fn Emu.ge_patch(mut e: Emu, arg: u32, spline: bool) {
+    let nu = (arg & 0xff).to_u64()
+    let nv = ((arg >> 8) & 0xff).to_u64()
+    let l = layout(e.ge.reg[0x12])
+    let du = std.num.max(e.ge.reg[0x36] & 0x7f, 1).to_u64()
+    let dv = std.num.max((e.ge.reg[0x36] >> 8) & 0x7f, 1).to_u64()
+    if nu < 4 || nv < 4 { return }
+    let pts: Vec<Raw> = []
+    for i in 0..(nu * nv).to_u32() { pts.push(e.vertex(l, e.index(l, i))) }
+    e.advance(l, (nu * nv).to_u32())
+    let ku = knots(nu, (arg >> 16) & 3)
+    let kv = knots(nv, (arg >> 18) & 3)
+    let pu = if spline { nu - 3 } else { (nu - 1) / 3 }
+    let pv = if spline { nv - 3 } else { (nv - 1) / 3 }
+    let has_tc = l.t & 3 != 0
+    let p = Pipe.new(e.ge, l.through)
+    let flip = e.ge.reg[0x38] & 1 == 1
+    for sv in 0..pv {
+        for su in 0..pu {
+            let grid: Vec<Vert> = Vec.with_capacity((du + 1) * (dv + 1))
+            for j in 0..dv + 1 {
+                let tv = j.to_f32() / dv.to_f32()
+                let bv = if spline { bspline(kv, sv + 3, sv.to_f32() + tv) } else { bernstein(tv) }
+                for i in 0..du + 1 {
+                    let tu = i.to_f32() / du.to_f32()
+                    let bu = if spline { bspline(ku, su + 3, su.to_f32() + tu) } else { bernstein(tu) }
+                    let first = if spline { sv * nu + su } else { sv * 3 * nu + su * 3 }
+                    let r = blend_points(pts, first, nu, bu, bv)
+                    // Normals come from the surface unless the program gave them.
+                    let lay = l
+                    if (l.t >> 5) & 3 == 0 {
+                        r.n = surface_normal(pts, first, nu, tu, tv, bu, bv)
+                        lay.t = l.t | 0x60
+                    }
+                    if !has_tc {
+                        r.u = su.to_f32() + tu
+                        r.v = sv.to_f32() + tv
+                    }
+                    grid.push(e.shade(lay, r))
+                }
+            }
+            for j in 0..dv {
+                for i in 0..du {
+                    let a = j * (du + 1) + i
+                    let b = a + du + 1
+                    if flip {
+                        e.triangle(l, p, grid[a], grid[a + 1], grid[b])
+                        e.triangle(l, p, grid[a + 1], grid[b + 1], grid[b])
+                    } else {
+                        e.triangle(l, p, grid[a], grid[b], grid[a + 1])
+                        e.triangle(l, p, grid[a + 1], grid[b], grid[b + 1])
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn blend_points(pts: Vec<Raw>, first: u64, stride: u64, bu: [f32; 4], bv: [f32; 4]) -> Raw {
+    let r = Raw { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, n: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, u: 0.0, v: 0.0, color: [0.0; 4], w: [0.0; 8] }
+    for j in 0u64..4 {
+        for i in 0u64..4 {
+            let k = bu[i] * bv[j]
+            let q = pts[first + j * stride + i]
+            r.pos.x += q.pos.x * k
+            r.pos.y += q.pos.y * k
+            r.pos.z += q.pos.z * k
+            r.n.x += q.n.x * k
+            r.n.y += q.n.y * k
+            r.n.z += q.n.z * k
+            r.u += q.u * k
+            r.v += q.v * k
+            for c in 0u64..4 { r.color[c] += q.color[c] * k }
+            for c in 0u64..8 { r.w[c] += q.w[c] * k }
+        }
+    }
+    r
+}
+
+/// Weights of the cubic's derivative at `t`, up to a factor.
+priv fn slope(t: f32) -> [f32; 4] {
+    let s = 1.0 - t
+    [-s * s, s * s - 2.0 * t * s, 2.0 * t * s - t * t, t * t]
+}
+
+/// The cross product of the surface's tangents, by differencing the control net.
+priv fn surface_normal(pts: Vec<Raw>, first: u64, stride: u64, tu: f32, tv: f32, bu: [f32; 4], bv: [f32; 4]) -> Vec3 {
+    let a = blend_points(pts, first, stride, slope(tu), bv).pos
+    let b = blend_points(pts, first, stride, bu, slope(tv)).pos
+    norm(Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x })
+}

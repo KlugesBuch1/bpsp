@@ -1,0 +1,707 @@
+/// The graphics engine's back half: triangles, sprites, lines and points to pixels, with texture
+/// sampling, tests and blending. Rounding follows the hardware where it is known.
+namespace bpsp
+
+/// A vertex on its way to the screen. After projection `w` holds 1/w.
+@derive(Copy)
+pub struct Vert {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+    pub u: f32
+    pub v: f32
+    pub q: f32
+    /// Color and separate specular color, 0 to 255.
+    pub c: [f32; 4]
+    pub s: [f32; 4]
+    pub fog: f32
+}
+
+/// The point `t` of the way from `a` to `b`.
+pub fn mix(a: Vert, b: Vert, t: f32) -> Vert {
+    let r = a
+    r.x += (b.x - a.x) * t
+    r.y += (b.y - a.y) * t
+    r.z += (b.z - a.z) * t
+    r.w += (b.w - a.w) * t
+    r.u += (b.u - a.u) * t
+    r.v += (b.v - a.v) * t
+    r.q += (b.q - a.q) * t
+    for i in 0u64..4 {
+        r.c[i] += (b.c[i] - a.c[i]) * t
+        r.s[i] += (b.s[i] - a.s[i]) * t
+    }
+    r.fog += (b.fog - a.fog) * t
+    r
+}
+
+@derive(Copy)
+priv struct Level { at: u32, stride: u32, w: i32, h: i32 }
+
+/// Everything a pixel needs to know, unpacked from the registers once per draw call.
+@derive(Copy)
+pub struct Pipe {
+    fb: u32
+    fb_w: u32
+    fb_fmt: u32
+    zb: u32
+    zb_w: u32
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
+    pub smooth: bool
+    through: bool
+    clear: bool
+    clear_color: bool
+    clear_alpha: bool
+    clear_depth: bool
+    tex: bool
+    tex_fmt: u32
+    swizzled: bool
+    levels: [Level; 8]
+    max_level: i32
+    lod_mode: u32
+    lod_bias: f32
+    clamp_u: bool
+    clamp_v: bool
+    linear_min: bool
+    linear_mag: bool
+    clut_fmt: u32
+    clut_shift: u32
+    clut_mask: u32
+    clut_start: u32
+    func: u32
+    func_alpha: bool
+    double: bool
+    env: u32
+    fog: bool
+    fog_color: u32
+    alpha_test: u32
+    alpha_ref: u32
+    alpha_mask: u32
+    color_test: u32
+    color_ref: u32
+    color_mask: u32
+    stencil: bool
+    stencil_func: u32
+    stencil_ref: u32
+    stencil_mask: u32
+    ops: [u32; 3]
+    z_func: u32
+    z_write: bool
+    z_min: f32
+    z_max: f32
+    blend: bool
+    src_factor: u32
+    dst_factor: u32
+    equation: u32
+    src_fix: u32
+    dst_fix: u32
+    dither: bool
+    dith: [u32; 4]
+    logic: u32
+    /// Framebuffer bits to leave alone, as 8888.
+    keep: u32
+    cull: u32
+}
+
+@overflow(wrap)
+pub fn Pipe.new(g: Ge, through: bool) -> Pipe {
+    let r = g.reg
+    let clear = r[0xd3] & 1 == 1
+    let tex = r[0x1e] & 1 == 1 && !clear
+    let levels: [Level; 8] = [Level { at: 0, stride: 0, w: 1, h: 1 }; 8]
+    for i in 0u64..8 {
+        let s = r[0xb8 + i]
+        levels[i] = Level {
+            at: (r[0xa0 + i] & 0xfffff0) | ((r[0xa8 + i] << 8) & 0x0f000000), stride: r[0xa8 + i] & 0x7ff,
+            w: (1u32 << std.num.min(s & 15, 9)).to_i32(), h: (1u32 << std.num.min((s >> 8) & 15, 9)).to_i32(),
+        }
+    }
+    let tflt = r[0xc6]
+    let zt = r[0x23] & 1 == 1
+    let zoff = 0x04000000u32
+    Pipe {
+        fb: zoff | (r[0x9c] & 0x1ffff0), fb_w: r[0x9d] & 0x7fc, fb_fmt: r[0xd2] & 3, zb: zoff | (r[0x9e] & 0x1ffff0), zb_w: r[0x9f] & 0x7fc,
+        x0: std.num.max(r[0xd4] & 0x3ff, r[0x15] & 0).to_i32(), y0: ((r[0xd4] >> 10) & 0x3ff).to_i32(),
+        x1: (r[0xd5] & 0x3ff).to_i32(), y1: ((r[0xd5] >> 10) & 0x3ff).to_i32(),
+        smooth: r[0x50] & 1 == 1, through, clear, clear_color: r[0xd3] & 0x100 != 0, clear_alpha: r[0xd3] & 0x200 != 0,
+        clear_depth: r[0xd3] & 0x400 != 0,
+        tex, tex_fmt: r[0xc3] & 15, swizzled: r[0xc2] & 1 == 1, levels, max_level: ((r[0xc2] >> 16) & 7).to_i32(),
+        lod_mode: r[0xc8] & 3, lod_bias: ((r[0xc8] >> 16) & 0xff).to_i8().to_f32() / 16.0,
+        clamp_u: r[0xc7] & 1 == 1, clamp_v: r[0xc7] & 0x100 != 0, linear_min: tflt & 1 == 1, linear_mag: tflt & 0x100 != 0,
+        clut_fmt: r[0xc5] & 3, clut_shift: (r[0xc5] >> 2) & 31, clut_mask: (r[0xc5] >> 8) & 0xff, clut_start: ((r[0xc5] >> 16) & 31) << 4,
+        func: r[0xc9] & 7, func_alpha: r[0xc9] & 0x100 != 0, double: r[0xc9] & 0x10000 != 0, env: r[0xca],
+        fog: r[0x1f] & 1 == 1 && !through && !clear, fog_color: r[0xcf],
+        alpha_test: if r[0x22] & 1 == 1 && !clear { r[0xdb] & 7 } else { 1 }, alpha_ref: (r[0xdb] >> 8) & 0xff, alpha_mask: (r[0xdb] >> 16) & 0xff,
+        color_test: if r[0x27] & 1 == 1 && !clear { r[0xd8] & 3 } else { 1 }, color_ref: r[0xd9], color_mask: r[0xda],
+        stencil: r[0x24] & 1 == 1 && !clear, stencil_func: r[0xdc] & 7, stencil_ref: (r[0xdc] >> 8) & 0xff, stencil_mask: (r[0xdc] >> 16) & 0xff,
+        ops: [r[0xdd] & 7, (r[0xdd] >> 8) & 7, (r[0xdd] >> 16) & 7],
+        z_func: if zt && !clear { r[0xde] & 7 } else { 1 }, z_write: if clear { r[0xd3] & 0x400 != 0 } else { zt && r[0xe7] & 1 == 0 },
+        z_min: (r[0xd6] & 0xffff).to_f32(), z_max: (r[0xd7] & 0xffff).to_f32(),
+        blend: r[0x21] & 1 == 1 && !clear, src_factor: r[0xdf] & 15, dst_factor: (r[0xdf] >> 4) & 15, equation: (r[0xdf] >> 8) & 7,
+        src_fix: r[0xe0], dst_fix: r[0xe1], dither: r[0x20] & 1 == 1 && !clear, dith: [r[0xe2], r[0xe3], r[0xe4], r[0xe5]],
+        logic: if r[0x28] & 1 == 1 && !clear { r[0xe6] & 15 } else { 3 },
+        keep: if clear { (if r[0xd3] & 0x100 != 0 { 0 } else { 0x00ffffff }) | (if r[0xd3] & 0x200 != 0 { 0 } else { 0xff000000 }) }
+            else { r[0xe8] | ((r[0xe9] & 0xff) << 24) },
+        cull: if r[0x1d] & 1 == 1 && !clear { (r[0x9b] & 1) + 1 } else { 0 },
+    }
+}
+
+// Textures.
+
+/// The texel at `(x, y)`, already wrapped into the level.
+@inline
+@overflow(wrap)
+priv fn texel(m: Mem, clut: [u8; 1024], p: Pipe, l: Level, x: u32, y: u32) -> u32 {
+    match p.tex_fmt {
+        0 | 1 | 2 => expand(m.r16(l.at + offset(p, l, x, y, 1)), p.tex_fmt)
+        3 => m.r32(l.at + offset(p, l, x, y, 2))
+        4 => {
+            let b = m.r8(l.at + if p.swizzled { swizzle(x >> 1, y, l.stride >> 1) } else { y * (l.stride >> 1) + (x >> 1) })
+            look_up(clut, p, if x & 1 == 1 { b >> 4 } else { b & 15 })
+        }
+        5 => look_up(clut, p, m.r8(l.at + offset(p, l, x, y, 0)))
+        6 => look_up(clut, p, m.r16(l.at + offset(p, l, x, y, 1)))
+        7 => look_up(clut, p, m.r32(l.at + offset(p, l, x, y, 2)))
+        _ => dxt(m, p.tex_fmt, l, x, y)
+    }
+}
+
+/// Swizzled textures are stored as 16-byte by 8-line blocks.
+@inline
+@overflow(wrap)
+priv fn swizzle(bx: u32, y: u32, pitch: u32) -> u32 { (y & ~7) * pitch + (bx & ~15) * 8 + (y & 7) * 16 + (bx & 15) }
+
+@inline
+@overflow(wrap)
+priv fn offset(p: Pipe, l: Level, x: u32, y: u32, log: u32) -> u32 {
+    if p.swizzled { swizzle(x << log, y, l.stride << log) } else { (y * l.stride + x) << log }
+}
+
+@inline
+@overflow(wrap)
+priv fn look_up(clut: [u8; 1024], p: Pipe, raw: u32) -> u32 {
+    let i = (((raw >> p.clut_shift) & p.clut_mask) | p.clut_start) & (if p.clut_fmt == 3 { 0xff } else { 0x1ff })
+    if p.clut_fmt == 3 {
+        let k = i.to_u64() * 4
+        clut[k].to_u32() | (clut[k + 1].to_u32() << 8) | (clut[k + 2].to_u32() << 16) | (clut[k + 3].to_u32() << 24)
+    } else {
+        let k = i.to_u64() * 2
+        expand(clut[k].to_u32() | (clut[k + 1].to_u32() << 8), p.clut_fmt)
+    }
+}
+
+/// Red, green or blue of a DXT color, whose red is on top.
+priv fn c565(c: u32, k: u32) -> u32 {
+    match k {
+        0 => (c >> 8) & 0xf8
+        1 => (c >> 3) & 0xfc
+        _ => (c << 3) & 0xf8
+    }
+}
+
+/// S3TC, with Sony's order: indices first, then the two colors, then alpha.
+@overflow(wrap)
+priv fn dxt(m: Mem, fmt: u32, l: Level, x: u32, y: u32) -> u32 {
+    let size = if fmt == 8 { 8u32 } else { 16 }
+    let b = l.at + ((y >> 2) * (l.stride >> 2) + (x >> 2)) * size
+    let bit = (y & 3) * 4 + (x & 3)
+    let i = (m.r32(b) >> (bit * 2)) & 3
+    let c0 = m.r16(b + 4)
+    let c1 = m.r16(b + 6)
+    let rgb = 0u32
+    let a = 255u32
+    for k in 0u32..3 {
+        let (p, q) = (c565(c0, k), c565(c1, k))
+        let v = match i {
+            0 => p
+            1 => q
+            2 => if c0 > c1 || fmt != 8 { (p * 2 + q) / 3 } else { (p + q) / 2 }
+            _ => if c0 > c1 || fmt != 8 { (p + q * 2) / 3 } else { 0 }
+        }
+        rgb = rgb | (v << (k * 8))
+    }
+    if fmt == 8 {
+        if i == 3 && c0 <= c1 { a = 0 }
+    } else if fmt == 9 {
+        a = ((m.r16(b + 8 + (y & 3) * 2) >> ((x & 3) * 4)) & 15) * 17
+    } else {
+        let a0 = m.r8(b + 14)
+        let a1 = m.r8(b + 15)
+        let bits = m.r32(b + 8).to_u64() | (m.r16(b + 12).to_u64() << 32)
+        let k = ((bits >> (bit * 3)) & 7).to_u32()
+        a = if k == 0 { a0 } else if k == 1 { a1 } else if a0 > a1 { ((8 - k) * a0 + (k - 1) * a1) / 7 }
+            else if k == 6 { 0 } else if k == 7 { 255 } else { ((6 - k) * a0 + (k - 1) * a1) / 5 }
+    }
+    rgb | (a << 24)
+}
+
+@inline
+@overflow(wrap)
+priv fn wrap(i: i32, n: i32, clamp: bool) -> u32 {
+    (if clamp { if i < 0 { 0 } else if i >= n { n - 1 } else { i } } else { i & (n - 1) }).to_u32()
+}
+
+/// Samples at `(u, v)`, in texels of level 0.
+@overflow(wrap)
+priv fn sample(m: Mem, clut: [u8; 1024], p: Pipe, u: f32, v: f32, level: u64, linear: bool) -> u32 {
+    let l = p.levels[level]
+    let k = 1.0 / (1u32 << level.to_u32()).to_f32()
+    let u = if level == 0 { u } else { u * k }
+    let v = if level == 0 { v } else { v * k }
+    if !linear {
+        return texel(m, clut, p, l, wrap(u.floor().to_i32(), l.w, p.clamp_u), wrap(v.floor().to_i32(), l.h, p.clamp_v))
+    }
+    // Four bits of position between texel centers.
+    let fu = (u * 256.0).floor().to_i32() - 128
+    let fv = (v * 256.0).floor().to_i32() - 128
+    let (x, y) = (fu >> 8, fv >> 8)
+    let a = ((fu >> 4) & 15).to_u32()
+    let b = ((fv >> 4) & 15).to_u32()
+    let (x0, x1) = (wrap(x, l.w, p.clamp_u), wrap(x + 1, l.w, p.clamp_u))
+    let (y0, y1) = (wrap(y, l.h, p.clamp_v), wrap(y + 1, l.h, p.clamp_v))
+    let c00 = texel(m, clut, p, l, x0, y0)
+    let c10 = texel(m, clut, p, l, x1, y0)
+    let c01 = texel(m, clut, p, l, x0, y1)
+    let c11 = texel(m, clut, p, l, x1, y1)
+    let (w00, w10, w01, w11) = ((16 - a) * (16 - b), a * (16 - b), (16 - a) * b, a * b)
+    let rb = ((c00 & 0xff00ff).to_u64() * w00.to_u64() + (c10 & 0xff00ff).to_u64() * w10.to_u64()
+        + (c01 & 0xff00ff).to_u64() * w01.to_u64() + (c11 & 0xff00ff).to_u64() * w11.to_u64()) >> 8
+    let ga = (((c00 >> 8) & 0xff00ff).to_u64() * w00.to_u64() + ((c10 >> 8) & 0xff00ff).to_u64() * w10.to_u64()
+        + ((c01 >> 8) & 0xff00ff).to_u64() * w01.to_u64() + ((c11 >> 8) & 0xff00ff).to_u64() * w11.to_u64()) >> 8
+    (rb.to_u32() & 0xff00ff) | ((ga.to_u32() & 0xff00ff) << 8)
+}
+
+// Pixels.
+
+@inline
+priv fn passes(func: u32, a: u32, b: u32) -> bool {
+    match func {
+        0 => false
+        1 => true
+        2 => a == b
+        3 => a != b
+        4 => a < b
+        5 => a <= b
+        6 => a > b
+        _ => a >= b
+    }
+}
+
+/// What the stencil becomes; `fmt` limits how fine its steps are.
+@overflow(wrap)
+priv fn stencil_op(op: u32, s: u32, r: u32, fmt: u32) -> u32 {
+    let one = match fmt {
+        1 => 0xffu32
+        2 => 0x11
+        _ => 1
+    }
+    match op {
+        1 => 0
+        2 => r
+        3 => ~s & 0xff
+        4 => if s + one > 255 { 255 } else { s + one }
+        5 => if s < one { 0 } else { s - one }
+        _ => s
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn load(m: Mem, p: Pipe, at: u32) -> u32 {
+    if p.fb_fmt == 3 { m.r32(at) } else {
+        let c = expand(m.r16(at), p.fb_fmt)
+        // 565 has no stencil.
+        if p.fb_fmt == 0 { c & 0x00ffffff } else { c }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn store(mut m: Mem, p: Pipe, at: u32, c: u32) {
+    match p.fb_fmt {
+        0 => m.w16(at, ((c >> 3) & 31) | ((c >> 5) & 0x7e0) | ((c >> 8) & 0xf800))
+        1 => m.w16(at, ((c >> 3) & 31) | ((c >> 6) & 0x3e0) | ((c >> 9) & 0x7c00) | ((c >> 16) & 0x8000))
+        2 => m.w16(at, ((c >> 4) & 15) | ((c >> 8) & 0xf0) | ((c >> 12) & 0xf00) | ((c >> 16) & 0xf000))
+        _ => m.w32(at, c)
+    }
+}
+
+/// A blend factor for one channel; `s` and `d` are its values, `sa` and `da` the alphas.
+@inline
+@overflow(wrap)
+priv fn factor(kind: u32, other: u32, sa: u32, da: u32, fix: u32) -> u32 {
+    match kind {
+        0 => other
+        1 => 255 - other
+        2 => sa
+        3 => 255 - sa
+        4 => da
+        5 => 255 - da
+        6 => std.num.min(sa * 2, 255)
+        7 => 255 - std.num.min(sa * 2, 255)
+        8 => std.num.min(da * 2, 255)
+        9 => 255 - std.num.min(da * 2, 255)
+        _ => fix
+    }
+}
+
+@overflow(wrap)
+priv fn blended(p: Pipe, s: u32, d: u32) -> u32 {
+    let sa = s >> 24
+    let da = d >> 24
+    let out = s & 0xff000000
+    for i in 0u32..3 {
+        let sh = i * 8
+        let a = (s >> sh) & 0xff
+        let b = (d >> sh) & 0xff
+        let fa = factor(p.src_factor, b, sa, da, (p.src_fix >> sh) & 0xff)
+        let fb = factor(p.dst_factor, a, sa, da, (p.dst_fix >> sh) & 0xff)
+        let x = (a * 2 + 1) * (fa * 2 + 1) / 1024
+        let y = (b * 2 + 1) * (fb * 2 + 1) / 1024
+        let v = match p.equation {
+            0 => x + y
+            1 => if x > y { x - y } else { 0 }
+            2 => if y > x { y - x } else { 0 }
+            3 => std.num.min(a, b)
+            4 => std.num.max(a, b)
+            _ => if a > b { a - b } else { b - a }
+        }
+        out = out | (std.num.min(v, 255) << sh)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn logic(op: u32, s: u32, d: u32) -> u32 {
+    let r = match op {
+        0 => 0u32
+        1 => s & d
+        2 => s & ~d
+        3 => s
+        4 => ~s & d
+        5 => d
+        6 => s ^ d
+        7 => s | d
+        8 => ~(s | d)
+        9 => ~(s ^ d)
+        10 => ~d
+        11 => s | ~d
+        12 => ~s
+        13 => ~s | d
+        14 => ~(s & d)
+        _ => 0xffffffff
+    }
+    (r & 0x00ffffff) | (s & 0xff000000)
+}
+
+/// Combines the texture and the vertex color.
+@overflow(wrap)
+priv fn textured(p: Pipe, t: u32, c: u32) -> u32 {
+    let ta = t >> 24
+    let ca = c >> 24
+    let a = if !p.func_alpha { ca } else {
+        match p.func {
+            0 | 2 | 4 => ta * (ca + 1) / 256
+            1 => ca
+            _ => ta
+        }
+    }
+    let out = a << 24
+    for i in 0u32..3 {
+        let sh = i * 8
+        let x = (t >> sh) & 0xff
+        let y = (c >> sh) & 0xff
+        let z = (p.env >> sh) & 0xff
+        let v = match p.func {
+            0 => if p.double { x * (y + 1) / 128 } else { x * (y + 1) / 256 }
+            1 => if p.func_alpha { (y * (255 - ta) + x * ta + 255) / 256 } else { x }
+            2 => (y * (255 - x) + z * x + 255) / 256
+            3 => x
+            _ => x + y
+        }
+        if p.double && p.func != 0 { v = v * 2 }
+        out = out | (std.num.min(v, 255) << sh)
+    }
+    out
+}
+
+/// Runs one pixel through the tests, blending and masks. `c` and `s` are 8888 colors.
+@inline
+@overflow(wrap)
+priv fn pixel(mut m: Mem, clut: [u8; 1024], p: Pipe, x: i32, y: i32, z: u32, c: u32, s: u32, fog: u32, uv: (f32, f32), level: u64, linear: bool) {
+    let n = y.to_u32() * p.fb_w + x.to_u32()
+    let at = p.fb + (if p.fb_fmt == 3 { n * 4 } else { n * 2 })
+    let zat = p.zb + (y.to_u32() * p.zb_w + x.to_u32()) * 2
+    if p.clear {
+        if p.clear_depth { m.w16(zat, z) }
+        if p.keep != 0xffffffff { store(mut m, p, at, if p.keep == 0 { c } else { (c & ~p.keep) | (load(m, p, at) & p.keep) }) }
+        return
+    }
+    let c = c
+    if p.tex { c = textured(p, sample(m, clut, p, uv.0, uv.1, level, linear), c) }
+    if s != 0 {
+        let sum = 0u32
+        for i in 0u32..3 { sum = sum | (std.num.min(((c >> (i * 8)) & 0xff) + ((s >> (i * 8)) & 0xff), 255) << (i * 8)) }
+        c = (c & 0xff000000) | sum
+    }
+    if p.fog {
+        let v = c & 0xff000000
+        for i in 0u32..3 { v = v | ((((c >> (i * 8)) & 0xff) * fog + ((p.fog_color >> (i * 8)) & 0xff) * (255 - fog) + 255) / 256 << (i * 8)) }
+        c = v
+    }
+    if p.color_test != 1 {
+        let hit = c & p.color_mask == p.color_ref & p.color_mask
+        if !(match p.color_test { 0 => false, 2 => hit, _ => !hit }) { return }
+    }
+    if p.alpha_test != 1 && !passes(p.alpha_test, (c >> 24) & p.alpha_mask, p.alpha_ref & p.alpha_mask) { return }
+    let old = if p.stencil || p.blend || p.logic != 3 || p.keep != 0 || p.fb_fmt != 0 { load(m, p, at) } else { 0 }
+    // The framebuffer's alpha is the stencil; only the stencil unit changes it.
+    let st = old >> 24
+    let depth_ok = p.z_func == 1 || passes(p.z_func, z, m.r16(zat))
+    if p.stencil {
+        if !passes(p.stencil_func, p.stencil_ref & p.stencil_mask, st & p.stencil_mask) {
+            st = stencil_op(p.ops[0], st, p.stencil_ref, p.fb_fmt)
+            let k = p.keep >> 24
+            store(mut m, p, at, (old & 0x00ffffff) | (((st & ~k) | ((old >> 24) & k)) << 24))
+            return
+        }
+        st = stencil_op(if depth_ok { p.ops[2] } else { p.ops[1] }, st, p.stencil_ref, p.fb_fmt)
+        if !depth_ok {
+            let k = p.keep >> 24
+            store(mut m, p, at, (old & 0x00ffffff) | (((st & ~k) | ((old >> 24) & k)) << 24))
+            return
+        }
+    } else if !depth_ok { return }
+    if p.z_write { m.w16(zat, z) }
+    if p.blend { c = blended(p, c, old) }
+    if p.dither {
+        let row = p.dith[(y & 3).to_u64()]
+        let v = (((row >> ((x & 3).to_u32() * 4)) & 15) << 28).to_i32() >> 28
+        let q = 0u32
+        for i in 0u32..3 { q = q | (std.num.clamp(((c >> (i * 8)) & 0xff).to_i32() + v, 0, 255).to_u32() << (i * 8)) }
+        c = (c & 0xff000000) | q
+    }
+    if p.logic != 3 { c = logic(p.logic, c, old) }
+    c = (c & 0x00ffffff) | (st << 24)
+    store(mut m, p, at, if p.keep == 0 { c } else { (c & ~p.keep) | (old & p.keep) })
+}
+
+@inline
+@overflow(wrap)
+priv fn pack(c: [f32; 4]) -> u32 {
+    byte(c[0]) | (byte(c[1]) << 8) | (byte(c[2]) << 16) | (byte(c[3]) << 24)
+}
+@inline
+priv fn byte(x: f32) -> u32 { if x <= 0.0 { 0 } else if x >= 255.0 { 255 } else { x.to_u32() } }
+@inline
+priv fn depth(z: f32) -> u32 { if z <= 0.0 { 0 } else if z >= 65535.0 { 65535 } else { z.to_u32() } }
+
+/// Picks the mip level and filter from how many texels a pixel steps over.
+priv fn lod(p: Pipe, texels: f32) -> (u64, bool) {
+    let l = match p.lod_mode {
+        1 => p.lod_bias
+        _ => (if texels > 0.0 { texels.log2() } else { 0.0 }) + p.lod_bias
+    }
+    let k = std.num.clamp((l + 0.5).floor().to_i32(), 0, p.max_level)
+    (k.to_u64(), if l > 0.0 { p.linear_min } else { p.linear_mag })
+}
+
+@overflow(wrap)
+pub fn point(mut m: Mem, clut: [u8; 1024], p: Pipe, v: Vert) {
+    let x = v.x.floor().to_i32()
+    let y = v.y.floor().to_i32()
+    if x < p.x0 || x > p.x1 || y < p.y0 || y > p.y1 { return }
+    let q = if v.q == 0.0 { 1.0 } else { 1.0 / v.q }
+    pixel(mut m, clut, p, x, y, depth(v.z), pack(v.c), pack(v.s), (v.fog * 255.0).to_u32(), (v.u * q, v.v * q), 0, p.linear_mag)
+}
+
+@overflow(wrap)
+pub fn line(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b: Vert) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let steps = std.num.min(std.num.max(dx.abs(), dy.abs()).ceil(), 8192.0).to_u32()
+    if steps == 0 { return }
+    for i in 0..steps {
+        let t = i.to_f32() / steps.to_f32()
+        let v = mix(a, b, t)
+        if !p.smooth {
+            v.c = b.c
+            v.s = b.s
+        }
+        // Texture coordinates are linear in clip space.
+        let w = a.w + (b.w - a.w) * t
+        let d = a.q * a.w + (b.q * b.w - a.q * a.w) * t
+        if w != 0.0 && d != 0.0 {
+            v.u = (a.u * a.w + (b.u * b.w - a.u * a.w) * t) / d
+            v.v = (a.v * a.w + (b.v * b.w - a.v * a.w) * t) / d
+            v.q = 1.0
+        }
+        point(mut m, clut, p, v)
+    }
+}
+
+/// A rectangle between two corners. The second gives color, depth and fog.
+@overflow(wrap)
+pub fn sprite(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b: Vert) {
+    let z = depth(b.z)
+    if !p.through && (b.z < p.z_min || b.z > p.z_max) { return }
+    let (left, right) = if a.x < b.x { (a.x, b.x) } else { (b.x, a.x) }
+    let (top, bottom) = if a.y < b.y { (a.y, b.y) } else { (b.y, a.y) }
+    if right == left || bottom == top { return }
+    let qa = if a.q == 0.0 { 1.0 } else { 1.0 / a.q }
+    let qb = if b.q == 0.0 { 1.0 } else { 1.0 / b.q }
+    let (au, av, bu, bv) = (a.u * qa, a.v * qa, b.u * qb, b.v * qb)
+    // Corners on the falling diagonal turn the texture by a quarter.
+    let turned = (a.x < b.x) != (a.y < b.y)
+    let c = pack(b.c)
+    let s = pack(b.s)
+    let fog = (b.fog * 255.0).to_u32()
+    // A pixel is inside when its center is.
+    let x0 = std.num.max((left - 0.5).ceil().to_i32(), p.x0)
+    let x1 = std.num.min((right - 0.5).ceil().to_i32() - 1, p.x1)
+    let y0 = std.num.max((top - 0.5).ceil().to_i32(), p.y0)
+    let y1 = std.num.min((bottom - 0.5).ceil().to_i32() - 1, p.y1)
+    let w = b.x - a.x
+    let h = b.y - a.y
+    let (dux, dvy) = if turned { ((bu - au) / h, (bv - av) / w) } else { ((bu - au) / w, (bv - av) / h) }
+    let (level, linear) = if p.tex { lod(p, std.num.max(dux.abs(), dvy.abs())) } else { (0u64, false) }
+    let y = y0
+    while y <= y1 {
+        let fy = y.to_f32() + 0.5 - a.y
+        let x = x0
+        while x <= x1 {
+            let fx = x.to_f32() + 0.5 - a.x
+            let uv = if turned { (au + fy * dux, av + fx * dvy) } else { (au + fx * dux, av + fy * dvy) }
+            pixel(mut m, clut, p, x, y, z, c, s, fog, uv, level, linear)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// A pixel exactly on an edge belongs to the triangle whose left or top that edge is.
+priv fn bias(dx: i32, dy: i32) -> i64 { if dy < 0 || (dy == 0 && dx > 0) { 0 } else { -1 } }
+
+/// Twice the area of the triangle from the edge `s` to `e` to `p`.
+@inline
+@overflow(wrap)
+priv fn edge(sx: i32, sy: i32, ex: i32, ey: i32, px: i32, py: i32) -> i64 {
+    (ex - sx).to_i64() * (py - sy).to_i64() - (ey - sy).to_i64() * (px - sx).to_i64()
+}
+
+/// Screen coordinates in sixteenths of a pixel.
+@inline
+priv fn fix(x: f32) -> i32 { (x * 16.0).floor().to_i32() }
+
+@overflow(wrap)
+pub fn triangle(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b0: Vert, c0: Vert) {
+    let b = b0
+    let c = c0
+    if !p.through {
+        if (a.z < p.z_min && b.z < p.z_min && c.z < p.z_min) || (a.z > p.z_max && b.z > p.z_max && c.z > p.z_max) { return }
+    }
+    let (ax, ay) = (fix(a.x), fix(a.y))
+    let area = (fix(b.x) - ax).to_i64() * (fix(c.y) - ay).to_i64() - (fix(b.y) - ay).to_i64() * (fix(c.x) - ax).to_i64()
+    if area == 0 { return }
+    if (p.cull == 1 && area < 0) || (p.cull == 2 && area > 0) { return }
+    if area < 0 {
+        b = c0
+        c = b0
+        area = -area
+    }
+    let (bx, by, cx, cy) = (fix(b.x), fix(b.y), fix(c.x), fix(c.y))
+    let x0 = std.num.max((std.num.min(ax, std.num.min(bx, cx)) - 8 + 15) >> 4, p.x0)
+    let x1 = std.num.min((std.num.max(ax, std.num.max(bx, cx)) - 8) >> 4, p.x1)
+    let y0 = std.num.max((std.num.min(ay, std.num.min(by, cy)) - 8 + 15) >> 4, p.y0)
+    let y1 = std.num.min((std.num.max(ay, std.num.max(by, cy)) - 8) >> 4, p.y1)
+    if x0 > x1 || y0 > y1 { return }
+
+    let px = x0 * 16 + 8
+    let py = y0 * 16 + 8
+    let (ba, bb, bc) = (bias(cx - bx, cy - by), bias(ax - cx, ay - cy), bias(bx - ax, by - ay))
+    let ra = edge(bx, by, cx, cy, px, py)
+    let rb = edge(cx, cy, ax, ay, px, py)
+    let rc = edge(ax, ay, bx, by, px, py)
+    let (dax, dbx, dcx) = ((by - cy).to_i64() * 16, (cy - ay).to_i64() * 16, (ay - by).to_i64() * 16)
+    let (day, dby, dcy) = ((cx - bx).to_i64() * 16, (ax - cx).to_i64() * 16, (bx - ax).to_i64() * 16)
+    let inv = 1.0 / area.to_f64()
+
+    let persp = !p.through && !(a.w == b.w && b.w == c.w && a.q == b.q && b.q == c.q)
+    let (ua, ub, uc) = if persp { (a.u * a.w, b.u * b.w, c.u * c.w) } else { (a.u, b.u, c.u) }
+    let (va, vb, vc) = if persp { (a.v * a.w, b.v * b.w, c.v * c.w) } else { (a.v, b.v, c.v) }
+    let (qa, qb, qc) = (a.q * a.w, b.q * b.w, c.q * c.w)
+    let q1 = if a.q == 0.0 { 1.0 } else { 1.0 / a.q }
+    let same = !p.smooth || (a.c == b.c && b.c == c.c)
+    let flat = pack(a.c)
+    let spec = a.s[0] + a.s[1] + a.s[2] + b.s[0] + b.s[1] + b.s[2] + c.s[0] + c.s[1] + c.s[2] > 0.0
+    let (level, linear) = if p.tex {
+        // Texels against pixels over the whole triangle.
+        let k = if a.q == 1.0 || a.q == 0.0 { 1.0 } else { q1 }
+        let ta = ((b.u - a.u) * (c.v - a.v) - (b.v - a.v) * (c.u - a.u)).abs() * k * k
+        lod(p, (ta.to_f64() * 256.0 * inv).sqrt().to_f32())
+    } else { (0u64, false) }
+
+    let y = y0
+    while y <= y1 {
+        let (ea, eb, ec) = (ra, rb, rc)
+        let x = x0
+        while x <= x1 {
+            if (ea + ba) | (eb + bb) | (ec + bc) >= 0 {
+                let wa = (ea.to_f64() * inv).to_f32()
+                let wb = (eb.to_f64() * inv).to_f32()
+                let wc = 1.0 - wa - wb
+                let z = a.z * wa + b.z * wb + c.z * wc
+                if p.through || (z >= p.z_min && z <= p.z_max) {
+                    let col = if same { flat } else {
+                        let v: [f32; 4] = [0.0; 4]
+                        for i in 0u64..4 { v[i] = a.c[i] * wa + b.c[i] * wb + c.c[i] * wc + 0.001 }
+                        pack(v)
+                    }
+                    let sp = if !spec { 0 } else {
+                        let v: [f32; 4] = [0.0; 4]
+                        for i in 0u64..3 { v[i] = a.s[i] * wa + b.s[i] * wb + c.s[i] * wc }
+                        pack(v)
+                    }
+                    let uv: (f32, f32) = if !p.tex { (0.0, 0.0) } else {
+                        let u = ua * wa + ub * wb + uc * wc
+                        let v = va * wa + vb * wb + vc * wc
+                        let d = if persp { 1.0 / (qa * wa + qb * wb + qc * wc) } else { q1 }
+                        (u * d, v * d)
+                    }
+                    let fog = if p.fog { ((a.fog * wa + b.fog * wb + c.fog * wc) * 255.0).to_u32() } else { 255 }
+                    pixel(mut m, clut, p, x, y, depth(z), col, sp, fog, uv, level, linear)
+                }
+            }
+            ea += dax
+            eb += dbx
+            ec += dcx
+            x += 1
+        }
+        ra += day
+        rb += dby
+        rc += dcy
+        y += 1
+    }
+}
+
+/// The picture on screen as 480 x 272 RGBA bytes.
+@overflow(wrap)
+pub fn Emu.screen(e: Emu, mut out: [u8]) {
+    let i = 0u64
+    for y in 0u32..272 {
+        for x in 0u32..480 {
+            if i + 4 > out.len() { return }
+            let n = y * e.fb_width + x
+            let c = if e.fb == 0 { 0 } else if e.fb_format == 3 { e.mem.r32(e.fb + n * 4) } else { expand(e.mem.r16(e.fb + n * 2), e.fb_format) }
+            out[i] = c.to_u8()
+            out[i + 1] = (c >> 8).to_u8()
+            out[i + 2] = (c >> 16).to_u8()
+            out[i + 3] = 255
+            i += 4
+        }
+    }
+}
