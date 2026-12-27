@@ -376,7 +376,9 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> {
         0xf78ba90a => 2 // sceKernelStderr
         0x109f50bc => { // sceIoOpen
             let p = e.mem.cstr(a0, 1023)
-            e.io.open_file(p, a1)
+            let fd = e.io.open_file(p, a1)
+            if fd == 0x80010002 { e.warn("Not found: $p") }
+            fd
         }
         0x810c4bc3 => e.io.close(a0) // sceIoClose
         0x6a638d83 => e.io_read(a0, a1, a2) // sceIoRead
@@ -459,6 +461,8 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> {
 
         // Display.
         0x0e20f177 => { // sceDisplaySetMode
+            if a0 != 0 { return .Some(0x80000107) }
+            if a1 != 480 || a2 != 272 { return .Some(0x80000104) }
             e.display_mode = (a0, a1, a2)
             0
         }
@@ -685,8 +689,13 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> {
             0
         }
         0x011f03c1 => return e.wide(e.epoch + e.micros()) // sceRtcGetAccumulativeTime
-        0x4cfa57b0 | 0xe7c27d1b => { // sceRtcGetCurrentClock, sceRtcGetCurrentClockLocalTime
-            // shortcut: local time is UTC until the front end passes a time zone.
+        0x4cfa57b0 => { // sceRtcGetCurrentClock
+            // The second argument is an offset in minutes.
+            e.put_date(a0, e.epoch + e.micros() + a1.to_i32().to_i64().to_u64() * 60000000)
+            0
+        }
+        0xe7c27d1b => { // sceRtcGetCurrentClockLocalTime
+            // shortcut: local time is UTC, until the window asks Windows for the time zone.
             e.put_date(a0, e.epoch + e.micros())
             0
         }
@@ -722,6 +731,19 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> {
             e.mem.w32(a1, (t.saturating_sub(62135596800000000) / 1000000).to_u32())
             0
         }
+        0xe1c93e47 => { // sceRtcGetTime64_t
+            let t = e.date_tick(a0) ?? 0
+            e.mem.w64(a1, t.saturating_sub(62135596800000000) / 1000000)
+            0
+        }
+        0x3a807cc8 => { // sceRtcSetTime_t
+            e.put_date(a0, 62135596800000000 + a1.to_u64() * 1000000)
+            0
+        }
+        0x1909c99b => { // sceRtcSetTime64_t
+            e.put_date(a0, 62135596800000000 + (a2.to_u64() | (a3.to_u64() << 32)) * 1000000)
+            0
+        }
         0x46ebb729 => 0 // sceUmdCheckMedium
         _ => {
             if e.seen.insert(nid) {
@@ -747,7 +769,6 @@ priv fn Emu.unix_micros(e: Emu) -> u64 { e.epoch + e.micros() - 6213559680000000
 @overflow(wrap)
 priv fn Emu.line_us(e: Emu) -> u64 { e.now + FRAME_US * CLOCK_MHZ - e.next_vblank }
 /// Vblank lasts from line 272 to 286; time in a frame counts from its start.
-@overflow(wrap)
 priv fn Emu.in_vblank(e: Emu) -> bool { e.line_us() / CLOCK_MHZ < 731 }
 @overflow(wrap)
 priv fn Emu.hcount(e: Emu) -> u32 { ((e.line_us() / CLOCK_MHZ * 286 / FRAME_US + 272) % 286).to_u32() }
@@ -777,13 +798,12 @@ priv fn Emu.format(e: Emu, at: u32, first: u32) -> str {
     let b: [u8] = f
     while i < b.len() {
         if b[i] != '%' || i + 1 >= b.len() {
-            if b[i] < 128 { out.push_byte(b[i]) }
+            if b[i] < 128 { out.push_byte(b[i] & 127) }
             i += 1
             continue
         }
         i += 1
-        let pad: u8 = ' '
-        if b[i] == '0' { pad = '0' }
+        let zeros = b[i] == '0'
         let width = 0u64
         while i < b.len() && ((b[i] >= '0' && b[i] <= '9') || b[i] == 'l' || b[i] == '-' || b[i] == '.') {
             if b[i] >= '0' && b[i] <= '9' { width = std.num.min(width * 10 + (b[i] - '0').to_u64(), 64) }
@@ -801,11 +821,15 @@ priv fn Emu.format(e: Emu, at: u32, first: u32) -> str {
                 part(h, k, 8)
             }
             's' => e.mem.cstr(v, 4096)
-            'c' => { let c = ""; c.push_byte(std.num.min(v & 0xff, 127).to_u8()); c }
+            'c' => {
+                let c = ""
+                c.push_byte(v.to_u8() & 127)
+                c
+            }
             _ => "%"
         }
         if b[i] != '%' { arg += 1 }
-        for _k in s.len()..std.num.max(width, s.len()) { out.push_byte(pad) }
+        for _k in s.len()..std.num.max(width, s.len()) { if zeros { out.push_byte('0') } else { out.push_byte(' ') } }
         out.push(s)
         i += 1
     }
@@ -814,9 +838,7 @@ priv fn Emu.format(e: Emu, at: u32, first: u32) -> str {
 
 // Dates count microseconds from 0001-01-01 in the proleptic Gregorian calendar.
 
-@overflow(wrap)
 pub fn leap(y: u32) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
-@overflow(wrap)
 pub fn month_days(y: u32, m: u32) -> u32 {
     match m {
         2 => if leap(y) { 29 } else { 28 }

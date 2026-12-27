@@ -125,9 +125,9 @@ pub fn Emu.load_module(mut e: Emu, file: [u8]) -> u64 fails { LoadError } {
     let entry = u32_at(d, 24)
     let m = Module {
         uid, name: e.mem.cstr(info + 4, 28), entry: if entry == 0xffffffff { 0 } else { base + entry },
-        stop: 0, gp, base: if relocatable { base } else { lo }, size: hi - (if relocatable { 0 } else { lo }),
+        gp, base: if relocatable { base } else { lo }, size: hi - (if relocatable { 0 } else { lo }),
     }
-    e.link_exports(mut m, e.mem.r32(info + 36), e.mem.r32(info + 40))
+    e.link_exports(e.mem.r32(info + 36), e.mem.r32(info + 40))
     e.link_imports(e.mem.r32(info + 44), e.mem.r32(info + 48))
     e.modules.push(move m)
     e.modules.len() - 1
@@ -250,11 +250,9 @@ priv fn Emu.relocate_packed(mut e: Emu, r: [u8], segs: Vec<u32>) {
     }
 }
 
-const NID_MODULE_STOP: u32 = 0xcee8593c
-
 /// Reads the export tables and gives earlier modules' stubs that wanted them the real address.
 @overflow(wrap)
-priv fn Emu.link_exports(mut e: Emu, mut m: Module, from: u32, to: u32) {
+priv fn Emu.link_exports(mut e: Emu, from: u32, to: u32) {
     let at = from
     while at < to {
         let words = e.mem.r8(at + 8)
@@ -264,9 +262,8 @@ priv fn Emu.link_exports(mut e: Emu, mut m: Module, from: u32, to: u32) {
         for i in 0..funcs {
             let nid = e.mem.r32(table + i * 4)
             let addr = e.mem.r32(table + (funcs + vars + i) * 4)
-            if e.mem.r32(at) == 0 {
-                if nid == NID_MODULE_STOP { m.stop = addr }
-            } else { e.exports.push((nid, addr)) }
+            // The table without a name holds the module's own entry points.
+            if e.mem.r32(at) != 0 { e.exports.push((nid, addr)) }
         }
         if words == 0 { break }
         at += words * 4

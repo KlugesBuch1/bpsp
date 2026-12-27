@@ -35,11 +35,13 @@ const E_BADF: u32 = 0x80020323
 const E_NOTDIR: u32 = 0x80010014
 
 @overflow(wrap)
-pub fn Io.new() -> Io { Io { files: [], dirs: ["ms0:/", "ms0:/PSP", "ms0:/PSP/GAME"], open: [], cwd: "ms0:/", next_fd: 3 } }
+pub fn Io.new() -> Io { Io { files: [], dirs: ["ms0:/", "ms0:/PSP", "ms0:/PSP/GAME", "ms0:/PSP/SAVEDATA"], open: [], cwd: "ms0:/", next_fd: 3 } }
 
 /// `p` as an absolute path without `.`, `..` or doubled slashes. Device aliases share one name.
 @overflow(wrap)
-pub fn Io.resolve(io: Io, p: str) -> str {
+pub fn Io.resolve(io: Io, given: str) -> str {
+    // The firmware takes DOS separators too.
+    let p = given.replace("\\", "/")
     let full = if p.contains(":") { p.clone() } else if p.starts_with("/") {
         let dev = io.cwd.split(":")
         "${dev[0]}:$p"
@@ -339,8 +341,6 @@ pub fn Emu.io_devctl(mut e: Emu) -> u32 {
         match cmd {
             1 => if output != 0 { e.mem.w32(output, 0) }
             2 => e.out.push_bytes(e.mem.bytes(input, len))
-            3 => {}
-            0x20 => e.shots += 1
             _ => {}
         }
         return 0

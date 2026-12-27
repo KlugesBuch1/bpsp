@@ -808,7 +808,6 @@ priv fn Emu.draw(mut e: Emu, l: Layout, kind: u32, vs: Vec<Vert>) {
     }
 }
 
-@overflow(wrap)
 priv fn Emu.line(mut e: Emu, l: Layout, p: Pipe, a: Vert, b: Vert) {
     let a = a
     let b = b
