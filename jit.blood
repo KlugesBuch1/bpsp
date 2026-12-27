@@ -96,8 +96,9 @@ pub fn Jit.new() -> Jit { Jit {} }
 @inline
 @overflow(wrap)
 priv fn entry(j: Jit, pc: u32) -> u64 { j.base + (CODE + (pc - RAM_BASE)).to_u64() }
+/// Whether a block can start at `pc`: in RAM, and not in the middle of an instruction.
 @inline
-priv fn in_ram(pc: u32) -> bool { pc.wrapping_sub(RAM_BASE) < RAM_SIZE }
+priv fn in_ram(pc: u32) -> bool { pc.wrapping_sub(RAM_BASE) < RAM_SIZE && pc & 3 == 0 }
 @inline
 priv fn has(j: Jit, pc: u32) -> bool { std.bytes.load_u32_le(j.code, entry(j, pc)) != 0 }
 

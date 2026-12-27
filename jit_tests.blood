@@ -132,3 +132,11 @@ test "a program that loads over itself runs the new code" {
     } }
     assert e.cpu.g(8) == 300
 }
+
+test "code that starts in the middle of an instruction still ends" {
+    let e = Emu.new()
+    e.mem.w32(0x08804000, 0x25080001)
+    e.cpu.jump(0x08804002)
+    provide { std.Unsafe } { provide { Exec } { assert e.jit.run(mut e.cpu, mut e.mem, 300) == 300 } }
+    assert e.cpu.g(8) == 1
+}
