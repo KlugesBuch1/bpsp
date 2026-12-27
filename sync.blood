@@ -226,7 +226,6 @@ pub fn Emu.a(e: Emu, i: u32) -> u32 { e.cpu.g(4 + i) }
 pub fn Emu.name_arg(e: Emu, a: u32) -> str { e.mem.cstr(a, 31) }
 
 /// The code for "no such object" of `kind`.
-@overflow(wrap)
 pub fn unknown(kind: Kind) -> u32 {
     match kind {
         .Sema => 0x80020199
@@ -245,8 +244,10 @@ pub fn unknown(kind: Kind) -> u32 {
     }
 }
 
+/// Adds an object and answers its id, or an error once there are more than the kernel has room for.
 @overflow(wrap)
 pub fn Emu.add(mut e: Emu, move o: Obj) -> u32 {
+    if e.objs.len() >= MAX_OBJECTS { return E_NO_MEMORY }
     let uid = e.uid()
     o.uid = uid
     e.objs.push(move o)
@@ -460,6 +461,7 @@ pub fn Emu.lw_create(mut e: Emu) -> u32 {
     let n = e.a(3)
     if n.to_i32() < 0 || (e.a(2) & 0x200 == 0 && n > 1) { return E_COUNT }
     let uid = e.add(Obj { uid: 0, kind: .LwMutex, name: e.name_arg(e.a(1)), attr: e.a(2), init: n, addr: at })
+    if uid == E_NO_MEMORY { return uid }
     e.mem.fill(at, 0, 32)
     e.mem.w32(at, n)
     if n > 0 { e.mem.w32(at + 4, e.cur) }
@@ -621,6 +623,7 @@ pub fn Emu.pipe_create(mut e: Emu) -> u32 {
     let size = e.a(3)
     let name = e.name_arg(e.a(0))
     let uid = e.add(Obj { uid: 0, kind: .Pipe, name: name.clone(), attr: e.a(2), size })
+    if uid == E_NO_MEMORY { return uid }
     if size > 0 && e.alloc(name, (e.a(2) >> 14) & 1, size, 0, uid) is .None {
         e.objs.retain { o => o.uid != uid }
         return E_NO_MEMORY
@@ -718,6 +721,7 @@ pub fn Emu.fpl_create(mut e: Emu) -> u32 {
     let bs = (size + align - 1) & ~(align - 1)
     let name = e.name_arg(e.a(0))
     let uid = e.add(Obj { uid: 0, kind: .Fpl, name: name.clone(), attr: e.a(2), size: bs, max: n, arg: size })
+    if uid == E_NO_MEMORY { return uid }
     let .Some(at) = e.alloc(name, (e.a(2) >> 14) & 1, bs * n, 0, uid) else {
         e.objs.retain { o => o.uid != uid }
         return E_NO_MEMORY
@@ -770,6 +774,7 @@ pub fn Emu.vpl_create(mut e: Emu) -> u32 {
     let size = (std.num.max(asked, 0x30) + 7) & 0xfffffff8
     let name = e.name_arg(e.a(0))
     let uid = e.add(Obj { uid: 0, kind: .Vpl, name: name.clone(), attr: e.a(2), size: size - 0x20 })
+    if uid == E_NO_MEMORY { return uid }
     let .Some(at) = e.alloc(name, (e.a(2) >> 14) & 1, size, 0, uid) else {
         e.objs.retain { o => o.uid != uid }
         return E_NO_MEMORY

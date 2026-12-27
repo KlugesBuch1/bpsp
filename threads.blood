@@ -7,6 +7,7 @@ pub fn Emu.thread_create(mut e: Emu, name: str, entry: u32, prio: u32, stack: u3
     if stack < 0x200 { return E_STACK_SIZE }
     if prio < 0x08 || prio > 0x77 { return E_PRIORITY }
     if entry != 0 && !e.mem.ok(entry) { return E_ENTRY }
+    if e.threads.len() >= MAX_THREADS { return E_NO_MEMORY }
     let size = (stack + 255) & 0xffffff00
     let uid = e.uid()
     let .Some(at) = e.alloc("stack/$name", 1, size, 0, uid) else { return E_NO_MEMORY }
@@ -55,7 +56,6 @@ pub fn Emu.thread_start(mut e: Emu, i: u64, len: u32, arg: u32) {
 }
 
 /// The thread a call names; 0 is the caller.
-@overflow(wrap)
 priv fn Emu.target(e: Emu, uid: u32) -> Option<u64> { if uid == 0 { e.find(e.cur) } else { e.find(uid) } }
 
 @overflow(wrap)
@@ -244,7 +244,6 @@ pub fn Emu.sys_stack_free(mut e: Emu) -> u32 {
 @overflow(wrap)
 pub fn Emu.sys_check_stack(e: Emu) -> u32 { e.cpu.r[29].wrapping_sub(e.threads[e.me()].stack) }
 
-@overflow(wrap)
 priv fn status_bits(t: Thread, running: bool) -> u32 {
     let s: u32 = match t.state {
         .Dormant => 16
@@ -254,7 +253,6 @@ priv fn status_bits(t: Thread, running: bool) -> u32 {
     if t.suspended { if s == 2 { 8 } else { s | 8 } } else { s }
 }
 
-@overflow(wrap)
 priv fn wait_type(w: Wait) -> u32 {
     match w.on {
         .Vblank | .Audio => 4
@@ -330,7 +328,6 @@ pub fn Emu.sys_id_list(mut e: Emu) -> u32 {
     n
 }
 
-@overflow(wrap)
 priv fn type_number(k: Kind) -> u32 {
     match k {
         .Sema => 2
