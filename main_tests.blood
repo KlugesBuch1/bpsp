@@ -1,0 +1,38 @@
+namespace bpsp
+
+test "only plain names in the program's own folder are saved" {
+    assert safe_name("$HOME/save/a.txt") == .Some("save/a.txt")
+    assert safe_name("ms0:/PSP/a.txt") is .None && safe_name("$HOME/eboot.pbp") is .None
+    assert safe_name("$HOME/a/../../b") is .None && safe_name("$HOME/a:b") is .None && safe_name("$HOME/a\\b") is .None
+    assert safe_name("$HOME/a.") is .None
+}
+
+test "paths" {
+    let io = Io.new()
+    io.cwd = "ms0:/PSP/GAME/a"
+    assert io.resolve("data/x.png") == "ms0:/PSP/GAME/a/data/x.png"
+    assert io.resolve("../b\\c") == "ms0:/PSP/GAME/b/c"
+    assert io.resolve("../../../../../x") == "ms0:/x" && io.resolve("fatms0:/a//./b") == "ms0:/a/b"
+}
+
+test "files are found in any case, read back and listed" {
+    let io = Io.new()
+    io.put("ms0:/PSP/GAME/a/Data.bin", b"abc")
+    assert io.find("ms0:/psp/game/A/DATA.BIN") is .Some(_)
+    assert io.open_file("ms0:/nothing", 1) == 0x80010002
+    assert io.open_file("ms0:/no/such/folder", 0x202) == 0x80010002
+    assert io.make_dir("ms0:/x") == 0 && io.remove_dir("ms0:/x") == 0
+    assert io.remove("ms0:/PSP/GAME/a/data.bin") == 0 && io.remove("ms0:/PSP/GAME/a/data.bin") != 0
+}
+
+test "dates" {
+    assert split_date(0) == (1, 1, 1, 0)
+    assert split_date(62135596800000000) == (1970, 1, 1, 0)
+    assert split_date((days_before(2024, 2) + 28) * 86400000000 + 5) == (2024, 2, 29, 5)
+    assert days_before(2026, 12) + 26 == 739976
+}
+
+test "sticks rest in the middle and reach both ends" {
+    assert axis(0, false, false) == 128 && axis(-32768, false, false) == 0 && axis(32767, false, false) == 255
+    assert axis(5000, false, false) == 128 && axis(0, true, false) == 0 && axis(0, true, true) == 128
+}

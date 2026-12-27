@@ -1,0 +1,122 @@
+namespace bpsp
+
+/// A machine about to run `code` at the usual place.
+fn with_code(code: [u32]) -> Emu {
+    let e = Emu.new()
+    for i in 0..code.len() { e.mem.w32(0x08804000 + i.to_u32() * 4, code[i]) }
+    e.cpu.jump(0x08804000)
+    e
+}
+
+test "a delay slot runs before the branch lands, and a likely branch not taken skips it" {
+    // beq $0,$0,+2; addiu $t0,$0,1; addiu $t0,$0,9; bnel $0,$0,+2; addiu $t1,$0,9; addiu $t2,$0,3
+    let e = with_code([0x10000002, 0x24080001, 0x24080009, 0x54000002, 0x24090009, 0x240a0003])
+    let _ = e.cpu.run(mut e.mem, 4)
+    assert e.cpu.g(8) == 1 && e.cpu.g(9) == 0 && e.cpu.g(10) == 3
+}
+
+test "dividing by zero and overflowing answer what the hardware does" {
+    // div $a0,$a1
+    let e = with_code([0x0085001a, 0x0085001a])
+    e.cpu.r[4] = 7
+    let _ = e.cpu.run(mut e.mem, 1)
+    assert e.cpu.lo == 0xffffffff && e.cpu.hi == 7
+    e.cpu.r[4] = 0x80000000
+    e.cpu.r[5] = 0xffffffff
+    let _ = e.cpu.run(mut e.mem, 1)
+    assert e.cpu.lo == 0x80000000 && e.cpu.hi == 0
+}
+
+test "memory mirrors, and what is not mapped is ignored" {
+    let m = Mem.new()
+    m.w32(0x48804000, 0x12345678)
+    m.w32(0x04200010, 5)
+    m.w32(0x20000000, 9)
+    assert m.r8(0x08804001) == 0x56 && m.r32(0x04000010) == 5 && m.r32(0x20000000) == 0
+    assert m.bytes(0x09fffff0, 100).len() == 16
+}
+
+test "a program that is not one is refused" {
+    let e = Emu.new()
+    assert (try e.load_module("not a program at all")).is_err()
+    assert (try e.load_module("\x7fELF")).is_err()
+    let r = try e.load_module("~PSP encrypted")
+    assert r is .Err(x) && x.text().contains("encrypted")
+}
+
+test "an elf file runs and prints" {
+    let e = Emu.new()
+    e.boot("ms0:/PSP/GAME/a/EBOOT.PBP", hello())?
+    for _i in 0..3 { e.run_frame() }
+    assert e.exited && e.error == ""
+    assert e.out.to_str()? == "hi" && e.io.cwd == "ms0:/PSP/GAME/a"
+}
+
+/// An ELF file linked to 0x08804000 that calls sceIoWrite(1, "hi", 2) and sceKernelExitGame().
+fn hello() -> Vec<u8> {
+    let base: u32 = 0x08804000
+    let code: [u32; 48] = [0; 48]
+    // 0x00: li $a0,1; lui $a1,0x880; addiu $a1,$a1,0x40a0; jal 0x40; li $a2,2; jal 0x48; nop
+    let start: [u32; 7] = [0x24040001, 0x3c050880, 0x24a540a0, 0x0e201010, 0x24060002, 0x0e201012, 0]
+    for i in 0u64..7 { code[i] = start[i] }
+    // 0x50: module information, whose words 11 and 12 bound the imports.
+    code[(0x50 + 44) / 4] = base + 0x84
+    code[(0x50 + 48) / 4] = base + 0x98
+    // 0x84: library name, flags, 5 words and 2 functions, NIDs, stubs
+    let lib: [u32; 5] = [base + 0xa4, 0, 0x00020005, base + 0xac, base + 0x40]
+    for i in 0u64..5 { code[0x84 / 4 + i] = lib[i] }
+    code[0xa0 / 4] = 0x00006968 // "hi"
+    code[0xa4 / 4] = 0x0000006c // "l"
+    code[0xac / 4] = 0x42ec03ac // sceIoWrite
+    code[0xb0 / 4] = 0x05572a5f // sceKernelExitGame
+    let b = std.bytes.Bytes.new()
+    b.push_bytes("\x7fELF\x01\x01\x01")
+    while b.len() < 16 { b.push_byte(0) }
+    b.push_u16_le(2)
+    b.push_u16_le(8)
+    // version, entry, program headers at 52, no sections, flags
+    for x in [1u32, base, 52, 0, 0] { b.push_u32_le(x) }
+    for x in [52u16, 32, 1, 0, 0, 0] { b.push_u16_le(x) }
+    // one segment: load, from 84 to the base; the physical address says where the module information is
+    for x in [1u32, 84, base, 84 + 0x50, 192, 192, 7, 16] { b.push_u32_le(x) }
+    for x in code { b.push_u32_le(x) }
+    b.into_vec()
+}
+
+test "a waiting thread wakes when the semaphore is signalled, or when its time is up" {
+    let e = Emu.new()
+    let sema = e.add(Obj { uid: 0, kind: .Sema, name: "s", attr: 0, max: 5 })
+    let a = e.thread_create("a", 0x08804000, 0x20, 0x1000, 0)
+    let i = e.find(a) ?? 99
+    e.thread_start(i, 0, 0)
+    e.resched()
+    assert e.cur == a
+    e.mem.w32(0x08900000, 1000)
+    let _ = e.wait_on(Wait { on: .Sema, id: sema, a: 2, timeout: 0x08900000 })
+    assert e.cur == 0 && e.threads[i].state == .Waiting
+    let k = e.obj(sema, .Sema) ?? 99
+    e.objs[k].count = 1
+    e.poke(sema)
+    assert e.threads[i].state == .Waiting
+    e.objs[k].count = 2
+    e.poke(sema)
+    assert e.threads[i].state == .Ready && e.threads[i].cpu.r[2] == 0 && e.objs[k].count == 0
+    e.resched()
+    let _ = e.wait_on(Wait { on: .Sema, id: sema, a: 1, timeout: 0x08900000 })
+    e.mem.fill(0x08804000, 0, 64)
+    e.threads[i].cpu.stop = .None
+    let until = e.threads[i].wait.until
+    e.now = until
+    e.wake(i, E_TIMEOUT)
+    assert e.threads[i].cpu.r[2] == E_TIMEOUT && e.mem.r32(0x08900000) == 0
+}
+
+test "memory is handed out from both ends and comes back" {
+    let e = Emu.new()
+    let all = e.free_memory().1
+    assert e.alloc("a", 0, 100, 0, 1) == .Some(0x08800000)
+    assert e.alloc("b", 1, 0x1000, 0, 2) == .Some(0x09fff000)
+    assert e.alloc("c", 0, 0x7fffffff, 0, 3) is .None
+    assert e.free_named(1) && e.free_named(2) && !e.free_named(2)
+    assert e.free_memory() == (all, all)
+}

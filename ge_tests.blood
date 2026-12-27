@@ -1,0 +1,63 @@
+namespace bpsp
+
+/// A machine with a 8888 framebuffer of 512 pixels a row and the whole screen open to drawing.
+fn canvas() -> Emu {
+    let e = Emu.new()
+    e.ge.reg[0x9d] = 512
+    e.ge.reg[0xd2] = 3
+    e.ge.reg[0xd5] = 479 | (271 << 10)
+    e
+}
+
+/// Draws `prim` from vertices of (color, x, y) in screen coordinates and answers how many pixels are lit.
+fn drawn(mut e: Emu, prim: u32, vs: [(u32, u32, u32)]) -> u32 {
+    let at: u32 = 0x08900000
+    for i in 0..vs.len() {
+        let p = at + i.to_u32() * 12
+        e.mem.w32(p, vs[i].0)
+        e.mem.w32(p + 4, vs[i].1 | (vs[i].2 << 16))
+    }
+    // BASE, VADDR, VTYPE (through, 16-bit positions, 8888 color), PRIM, FINISH, END
+    let list: [u32; 6] = [0x10080000, 0x01900000, 0x1280011c, 0x04000000 | (prim << 16) | vs.len().to_u32(), 0x0f000000, 0x0c000000]
+    for i in 0u64..6 { e.mem.w32(0x08910000 + i.to_u32() * 4, list[i]) }
+    let _ = e.ge_enqueue(0x08910000, 0, 0xffffffff, 0, false)
+    let n = 0u32
+    for k in 0u32..512 * 272 { if e.mem.r32(0x04000000 + k * 4) & 0xffffff != 0 { n += 1 } }
+    n
+}
+
+test "a sprite covers its pixels once, and the scissor cuts it" {
+    let e = canvas()
+    assert drawn(mut e, 6, [(0, 10, 20), (0xff00ff00, 30, 25)]) == 100
+    assert e.mem.r32(0x04000000 + (20 * 512 + 10) * 4) & 0xffffff == 0xff00
+    let f = canvas()
+    f.ge.reg[0xd5] = 14 | (271 << 10)
+    assert drawn(mut f, 6, [(0, 10, 20), (0xff00ff00, 30, 25)]) == 25
+}
+
+test "two triangles that share an edge fill a square without a gap or an overlap" {
+    let e = canvas()
+    // Adding blend: a pixel drawn twice would show.
+    e.ge.reg[0x21] = 1
+    e.ge.reg[0xdf] = 0xaa
+    e.ge.reg[0xe0] = 0xffffff
+    e.ge.reg[0xe1] = 0xffffff
+    let c: u32 = 0xff404040
+    assert drawn(mut e, 4, [(c, 7, 7), (c, 40, 9), (c, 9, 50), (c, 44, 47)]) > 1000
+    for k in 0u32..512 * 272 {
+        let p = e.mem.r32(0x04000000 + k * 4) & 0xffffff
+        assert p == 0 || p == 0x404040
+    }
+}
+
+test "16-bit colors widen to the full range" {
+    assert expand(0xffff, 0) == 0xffffffff && expand(0x7fff, 1) == 0x00ffffff && expand(0xf00f, 2) == 0xff0000ff
+}
+
+test "a list that never ends is given up" {
+    let e = canvas()
+    e.mem.w32(0x08910000, 0x10080000)
+    e.mem.w32(0x08910004, 0x08910000)
+    let _ = e.ge_enqueue(0x08910000, 0, 0xffffffff, 0, false)
+    assert e.log.to_str()?.contains("did not end")
+}
