@@ -1,0 +1,4 @@
+*.exe
+*.ppm
+/target
+/tests/pspautotests
