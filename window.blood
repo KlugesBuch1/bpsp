@@ -115,7 +115,7 @@ pub fn choose_file() -> str needs { User32 } {
     let pattern = User32.place_of_text(mut filter.items.slice_mut(0, filter.len()), 0, 0)
     let o = OpenName {
         size: 152, owner: 0, module: 0, filter: pattern, custom: 0, max_custom: 0, filter_index: 1, file: at, max_file: 4096, title_file: 0,
-        max_title: 0, initial: 0, title: 0, flags: 0x1800 | 0x8, offset: 0, extension: 0, default: 0, data: 0, hook: 0, template: 0,
+        max_title: 0, initial: 0, title: 0, flags: 0x1800 | 0xc, offset: 0, extension: 0, default: 0, data: 0, hook: 0, template: 0,
         reserved: 0, reserved2: 0, flags_ex: 0,
     }
     let ok = User32.choose(mut o) != 0
