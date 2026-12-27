@@ -1,0 +1,362 @@
+/// The file system the program sees: files the host put in memory, on any of the PSP's devices.
+namespace bpsp
+
+pub struct File { pub path: str, pub data: Vec<u8> }
+
+pub struct Open {
+    pub fd: u32
+    /// The file's path, or the directory's.
+    pub path: str
+    pub at: u64
+    pub flags: u32
+    /// What is left to list, if this is a directory.
+    pub list: Option<Vec<(str, bool, u64)>>
+    /// Result of the last asynchronous call, not yet collected.
+    pub pending: Option<u64>
+}
+
+pub struct Io {
+    pub files: Vec<File>
+    pub dirs: Vec<str>
+    pub open: Vec<Open>
+    pub cwd: str
+    pub next_fd: u32
+}
+
+const E_NOENT: u32 = 0x80010002
+const E_EXIST: u32 = 0x80010011
+const E_INVAL: u32 = 0x80010016
+const E_BADF: u32 = 0x80020323
+const E_NOTDIR: u32 = 0x80010014
+
+@overflow(wrap)
+pub fn Io.new() -> Io { Io { files: [], dirs: ["ms0:/", "ms0:/PSP", "ms0:/PSP/GAME"], open: [], cwd: "ms0:/", next_fd: 3 } }
+
+/// `p` as an absolute path without `.`, `..` or doubled slashes. Device aliases share one name.
+@overflow(wrap)
+pub fn Io.resolve(io: Io, p: str) -> str {
+    let full = if p.contains(":") { p.clone() } else if p.starts_with("/") {
+        let dev = io.cwd.split(":")
+        "${dev[0]}:$p"
+    } else { "${io.cwd}/$p" }
+    let colon = full.find(":") ?? 0
+    let head = part(full, 0, colon)
+    let dev = std.text.ascii_lower_str(head)
+    let dev = if dev.starts_with("fatms") || dev.starts_with("ms") { "ms0" } else if dev.starts_with("disc") || dev.starts_with("umd") || dev.starts_with("isofs") { "disc0" } else { dev }
+    let parts: Vec<str> = []
+    let tail = part(full, colon + 1, full.len())
+    for s in tail.split("/") {
+        if s == "" || s == "." { continue }
+        if s == ".." { let _ = try parts.pop() } else { parts.push(s.clone()) }
+    }
+    "$dev:/${std.text.join(parts, "/")}"
+}
+
+/// An owned copy of bytes `from` to `to` of `s`.
+pub fn part(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+/// Memory sticks are FAT: names match in any case.
+@overflow(wrap)
+priv fn same(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+@overflow(wrap)
+pub fn Io.find(io: Io, path: str) -> Option<u64> {
+    for i in 0..io.files.len() { if same(io.files[i].path, path) { return .Some(i) } }
+    .None
+}
+
+@overflow(wrap)
+pub fn Io.is_dir(io: Io, path: str) -> bool {
+    if path.ends_with(":/") { return true }
+    for d in io.dirs { if same(d, path) { return true } }
+    false
+}
+
+/// Adds or replaces a file and the directories above it.
+@overflow(wrap)
+pub fn Io.put(mut io: Io, path: str, move data: Vec<u8>) {
+    let path = io.resolve(path)
+    io.make_dirs(path)
+    if io.find(path) is .Some(i) { io.files[i].data = move data } else { io.files.push(File { path, data: move data }) }
+}
+
+@overflow(wrap)
+priv fn Io.make_dirs(mut io: Io, path: str) {
+    for i in 0..path.len() {
+        if path.byte(i) == '/' && i > 0 && path.byte(i - 1) != ':' {
+            let d = part(path, 0, i)
+            if !io.is_dir(d) { io.dirs.push(d) }
+        }
+    }
+}
+
+/// The names directly inside `dir`: (name, is a directory, size).
+@overflow(wrap)
+priv fn Io.children(io: Io, dir: str) -> Vec<(str, bool, u64)> {
+    let pre = if dir.ends_with("/") { dir.clone() } else { "$dir/" }
+    let v: Vec<(str, bool, u64)> = []
+    if !dir.ends_with(":/") {
+        v.push((".", true, 0))
+        v.push(("..", true, 0))
+    }
+    for d in io.dirs {
+        if d.len() > pre.len() && same(part(d, 0, pre.len()), pre) && !part(d, pre.len(), d.len()).contains("/") { v.push((part(d, pre.len(), d.len()), true, 0)) }
+    }
+    for f in io.files {
+        if f.path.len() > pre.len() && same(part(f.path, 0, pre.len()), pre) && !part(f.path, pre.len(), f.path.len()).contains("/") {
+            v.push((part(f.path, pre.len(), f.path.len()), false, f.data.len()))
+        }
+    }
+    v
+}
+
+@overflow(wrap)
+pub fn Io.handle(io: Io, fd: u32) -> Option<u64> {
+    for i in 0..io.open.len() { if io.open[i].fd == fd { return .Some(i) } }
+    .None
+}
+
+@overflow(wrap)
+pub fn Io.open_file(mut io: Io, path: str, flags: u32) -> u32 {
+    let path = io.resolve(path)
+    if io.is_dir(path) { return if flags & 2 != 0 { 0x80010015 } else { E_NOENT } }
+    let found = io.find(path)
+    if found is .None {
+        if flags & 0x200 == 0 { return E_NOENT }
+        let cut = path.len()
+        while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
+        let dir = if cut > 0 && part(path, 0, cut).ends_with(":/") { part(path, 0, cut) } else { part(path, 0, std.num.max(cut, 1) - 1) }
+        if !io.is_dir(dir) && !path.starts_with("host") { return E_NOENT }
+        io.files.push(File { path: path.clone(), data: [] })
+    } else if flags & 0x0a00 == 0x0a00 { return E_EXIST }
+    if flags & 0x400 != 0 && flags & 2 != 0 { if io.find(path) is .Some(i) { io.files[i].data.clear() } }
+    let fd = io.next_fd
+    io.next_fd += 1
+    io.open.push(Open { fd, path, at: 0, flags, list: .None, pending: .None })
+    fd
+}
+
+@overflow(wrap)
+pub fn Io.open_dir(mut io: Io, path: str) -> u32 {
+    let path = io.resolve(path)
+    if !io.is_dir(path) { return if io.find(path) is .Some(_) { E_NOTDIR } else { E_NOENT } }
+    let list = io.children(path)
+    list.reverse()
+    let fd = io.next_fd
+    io.next_fd += 1
+    io.open.push(Open { fd, path, at: 0, flags: 0, list: .Some(move list), pending: .None })
+    fd
+}
+
+@overflow(wrap)
+pub fn Io.close(mut io: Io, fd: u32) -> u32 {
+    if fd <= 2 { return 0 }
+    let n = io.open.len()
+    io.open.retain { o => o.fd != fd }
+    if io.open.len() == n { E_BADF } else { 0 }
+}
+
+@overflow(wrap)
+pub fn Io.remove(mut io: Io, path: str) -> u32 {
+    let path = io.resolve(path)
+    let .Some(i) = io.find(path) else { return E_NOENT }
+    let _ = try io.files.remove(i)
+    0
+}
+
+@overflow(wrap)
+pub fn Io.remove_dir(mut io: Io, path: str) -> u32 {
+    let path = io.resolve(path)
+    if !io.is_dir(path) || path.ends_with(":/") { return E_NOENT }
+    if io.children(path).len() > 2 { return 0x8001005a }
+    io.dirs.retain { d => !same(d, path) }
+    0
+}
+
+@overflow(wrap)
+pub fn Io.make_dir(mut io: Io, path: str) -> u32 {
+    let path = io.resolve(path)
+    if io.is_dir(path) || io.find(path) is .Some(_) { return E_EXIST }
+    let parent = path.clone()
+    while parent.len() > 0 && !parent.ends_with("/") { parent = part(parent, 0, parent.len() - 1) }
+    if !parent.ends_with(":/") { parent = part(parent, 0, parent.len() - 1) }
+    if !io.is_dir(parent) { return E_NOENT }
+    io.dirs.push(path)
+    0
+}
+
+@overflow(wrap)
+pub fn Io.rename(mut io: Io, from: str, to: str) -> u32 {
+    let a = io.resolve(from)
+    // A bare new name stays in the old one's directory.
+    let b = if to.contains("/") { io.resolve(to) } else {
+        let cut = a.len()
+        while cut > 0 && a.byte(cut - 1) != '/' { cut -= 1 }
+        "${part(a, 0, cut)}$to"
+    }
+    if io.find(b) is .Some(_) { return E_EXIST }
+    let .Some(i) = io.find(a) else { return E_NOENT }
+    io.files[i].path = b
+    0
+}
+
+// Calls.
+
+@overflow(wrap)
+pub fn Emu.io_read(mut e: Emu, fd: u32, at: u32, n: u32) -> u32 {
+    if fd <= 2 { return 0 }
+    let .Some(h) = e.io.handle(fd) else { return E_BADF }
+    if e.io.open[h].flags & 1 == 0 || e.io.open[h].list is .Some(_) { return E_BADF }
+    if n.to_i32() < 0 { return E_INVAL }
+    let .Some(f) = e.io.find(e.io.open[h].path) else { return E_BADF }
+    let from = std.num.min(e.io.open[h].at, e.io.files[f].data.len())
+    let len = std.num.min(n.to_u64(), e.io.files[f].data.len() - from)
+    e.mem.write(at, e.io.files[f].data.view_of()[from..from + len])
+    e.io.open[h].at = from + len
+    len.to_u32()
+}
+
+@overflow(wrap)
+pub fn Emu.io_write(mut e: Emu, fd: u32, at: u32, n: u32) -> u32 {
+    if n.to_i32() < 0 { return E_INVAL }
+    if fd <= 2 {
+        if fd != 0 { e.out.push_bytes(e.mem.bytes(at, n)) }
+        return n
+    }
+    let .Some(h) = e.io.handle(fd) else { return E_BADF }
+    if e.io.open[h].flags & 2 == 0 || e.io.open[h].list is .Some(_) { return E_BADF }
+    let .Some(f) = e.io.find(e.io.open[h].path) else { return E_BADF }
+    let src = e.mem.bytes(at, n)
+    let len = src.len()
+    let size = e.io.files[f].data.len()
+    let to = if e.io.open[h].flags & 0x100 != 0 { size } else { e.io.open[h].at }
+    // A file cannot outgrow the stick.
+    if to + len > 0x10000000 { return 0x8001001c }
+    if to + len > size { e.io.files[f].data.resize_u8(to + len, 0) }
+    let _ = std.slice.copy_bytes(mut e.io.files[f].data.items.slice_mut(to, to + len), src)
+    e.io.open[h].at = to + len
+    n
+}
+
+@overflow(wrap)
+pub fn Emu.io_seek(mut e: Emu, fd: u32, off: i64, whence: u32) -> u64 {
+    let bad = E_BADF.to_i32().to_i64().to_u64()
+    let .Some(h) = e.io.handle(fd) else { return bad }
+    let .Some(f) = e.io.find(e.io.open[h].path) else { return bad }
+    let base = match whence {
+        0 => 0i64
+        1 => e.io.open[h].at.to_i64()
+        2 => e.io.files[f].data.len().to_i64()
+        _ => return E_INVAL.to_i32().to_i64().to_u64()
+    }
+    let to = base.wrapping_add(off)
+    if to < 0 { return E_INVAL.to_i32().to_i64().to_u64() }
+    e.io.open[h].at = to.to_u64()
+    to.to_u64()
+}
+
+/// Writes a `SceIoStat`: mode, attributes, size, then times this file system does not keep.
+@overflow(wrap)
+priv fn Emu.put_stat(mut e: Emu, at: u32, dir: bool, size: u64) {
+    e.mem.fill(at, 0, 88)
+    e.mem.w32(at, if dir { 0x11ff } else { 0x21ff })
+    e.mem.w32(at + 4, if dir { 0x10 } else { 0x20 })
+    e.mem.w64(at + 8, size)
+    for i in 0u32..3 {
+        e.mem.w16(at + 16 + i * 16, 2026)
+        e.mem.w16(at + 18 + i * 16, 1)
+        e.mem.w16(at + 20 + i * 16, 1)
+    }
+}
+
+@overflow(wrap)
+pub fn Emu.io_stat(mut e: Emu, path: str, at: u32) -> u32 {
+    let p = e.io.resolve(path)
+    if e.io.is_dir(p) {
+        e.put_stat(at, true, 0)
+        return 0
+    }
+    let .Some(f) = e.io.find(p) else { return E_NOENT }
+    let n = e.io.files[f].data.len()
+    e.put_stat(at, false, n)
+    0
+}
+
+/// `sceIoDread`: one entry into a `SceIoDirent`; 0 after the last.
+@overflow(wrap)
+pub fn Emu.io_next(mut e: Emu, fd: u32, at: u32) -> u32 {
+    let .Some(h) = e.io.handle(fd) else { return E_BADF }
+    let .Some(list) = std.mem.replace(mut e.io.open[h].list, .None) else { return E_BADF }
+    let item = (try list.pop()).ok()
+    e.io.open[h].list = .Some(move list)
+    let .Some(it) = item else { return 0 }
+    let (name, dir, size) = move it
+    e.put_stat(at, dir, size)
+    e.mem.put_str(at + 88, name, 256)
+    1
+}
+
+@overflow(wrap)
+pub fn Emu.io_chdir(mut e: Emu, path: str) -> u32 {
+    let p = e.io.resolve(path)
+    if !e.io.is_dir(p) { return E_NOENT }
+    e.io.cwd = p
+    0
+}
+
+/// Asynchronous calls do their work at once and park the result for `sceIoWaitAsync`.
+@overflow(wrap)
+pub fn Emu.io_async(mut e: Emu, fd: u32, r: u64) -> u32 {
+    let .Some(h) = e.io.handle(fd) else { return E_BADF }
+    e.io.open[h].pending = .Some(r)
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.io_wait_async(mut e: Emu, fd: u32, at: u32) -> u32 {
+    let .Some(h) = e.io.handle(fd) else { return E_BADF }
+    let .Some(r) = e.io.open[h].pending else { return 0x8002032a }
+    e.mem.w64(at, r)
+    e.io.open[h].pending = .None
+    // An asynchronous close or failed open ends the handle here.
+    if e.io.open[h].flags == 0xffffffff { let _ = e.io.close(fd) }
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.io_devctl(mut e: Emu) -> u32 {
+    let dev = e.mem.cstr(e.a(0), 64)
+    let (cmd, input, len, output) = (e.a(1), e.a(2), e.a(3), e.a(4))
+    if dev == "emulator:" || dev == "kemulator:" {
+        match cmd {
+            1 => if output != 0 { e.mem.w32(output, 0) }
+            2 => e.out.push_bytes(e.mem.bytes(input, len))
+            3 => {}
+            0x20 => e.shots += 1
+            _ => {}
+        }
+        return 0
+    }
+    if dev.starts_with("ms") || dev.starts_with("fatms") {
+        match cmd {
+            0x02025806 | 0x02025801 => if output != 0 { e.mem.w32(output, if cmd == 0x02025801 { 4 } else { 1 }) }
+            0x02425823 => if output != 0 { e.mem.w32(output, 1) }
+            0x02425818 => { // free space: clusters, free, writable, sector size, sectors per cluster
+                let p = e.mem.r32(input)
+                e.mem.w32(p, 0x10000)
+                e.mem.w32(p + 4, 0x8000)
+                e.mem.w32(p + 8, 0x8000)
+                e.mem.w32(p + 12, 512)
+                e.mem.w32(p + 16, 64)
+            }
+            0x02415821 => { // insert callback: the stick is already in
+                let cb = e.mem.r32(input)
+                let _ = e.notify(cb, 1)
+            }
+            0x02415822 => {}
+            _ => return 0x80020325
+        }
+        return 0
+    }
+    0x80020321
+}
