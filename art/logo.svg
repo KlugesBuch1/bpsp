@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 436 204" role="img" aria-label="bpsp">
+  <g fill="#ff5a36" fill-rule="evenodd">
+    <!-- b, with a directional pad for its bowl -->
+    <path d="M2 2h28v57a52 52 0 1 1-28 46zM43 71v20H23v22h20v20h22v-20h20V91H65V71zM46 102a8 8 0 1 0 16 0a8 8 0 1 0-16 0z"/>
+    <path id="p" d="M122 202h28v-57a52 52 0 1 0-28-46zM174 78a24 24 0 1 1 0 48a24 24 0 1 1 0-48z"/>
+    <use href="#p" x="208"/>
+  </g>
+  <path d="M311 64h-42a19 19 0 0 0 0 38h17a19 19 0 0 1 0 38h-45" fill="none" stroke="#ff5a36" stroke-width="28"/>
+</svg>

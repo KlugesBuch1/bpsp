@@ -1,4 +1,4 @@
-# bpsp
+<h1><img src="art/logo.svg" alt="bpsp" width="240"></h1>
 
 A PSP emulator for Windows, written in [Blood](https://blood-lang.org).
 
@@ -6,6 +6,8 @@ A PSP emulator for Windows, written in [Blood](https://blood-lang.org).
 - Needs no firmware files: it answers the calls programs make to Sony's firmware itself.
 - Translates programs to x86-64 machine code as they run and draws eight pixels at a time.
 - Written from scratch, with no code from other emulators.
+
+![Five graphics samples of the PSPSDK running in bpsp](art/demo.gif)
 
 ## Use
 
