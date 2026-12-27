@@ -106,8 +106,6 @@ pub struct Pipe {
     dither: bool
     dith: [u32; 4]
     logic: u32
-    /// Nothing depends on what the framebuffer holds but its alpha.
-    plain: bool
     /// Framebuffer bits to leave alone, as 8888.
     keep: u32
     cull: u32
@@ -129,10 +127,8 @@ pub fn Pipe.new(g: Ge, through: bool) -> Pipe {
     let tflt = r[0xc6]
     let zt = r[0x23] & 1 == 1
     let zoff = 0x04000000u32
-    let plain = !clear && r[0x24] & 1 == 0 && (!zt || r[0xde] & 7 == 1) && r[0x21] & 1 == 0 && r[0x20] & 1 == 0 && r[0x28] & 1 == 0
-        && r[0xe8] == 0 && r[0xe9] & 0xff == 0
     Pipe {
-        plain, cost: if tex { 2 } else { 1 },
+        cost: if tex { 2 } else { 1 },
         fb: zoff | (r[0x9c] & 0x1ffff0), fb_w: r[0x9d] & 0x7fc, fb_fmt: r[0xd2] & 3, zb: zoff | (r[0x9e] & 0x1ffff0), zb_w: r[0x9f] & 0x7fc,
         x0: std.num.max(r[0xd4] & 0x3ff, r[0x15] & 0).to_i32(), y0: ((r[0xd4] >> 10) & 0x3ff).to_i32(),
         x1: (r[0xd5] & 0x3ff).to_i32(), y1: ((r[0xd5] >> 10) & 0x3ff).to_i32(),
@@ -159,48 +155,138 @@ pub fn Pipe.new(g: Ge, through: bool) -> Pipe {
     }
 }
 
-// Textures.
+// Eight pixels side by side are drawn at once: a `simd` holds one value for each.
 
-/// The texel at `(x, y)`, already wrapped into the level.
+@inline
+priv fn eight(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+@inline
+priv fn eightf(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline
+priv fn pick(m: simd<bool, 8>, yes: simd<u32, 8>, no: simd<u32, 8>) -> simd<u32, 8> { std.simd.u32x8.select(m, yes, no) }
+@inline
+priv fn least(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { std.simd.u32x8.min(a, b) }
+@inline
+priv fn all_of(on: bool) -> simd<bool, 8> { std.simd.boolx8.splat(on) }
+const STEPS: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+const STEPSF: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+/// The first `n` of the eight.
+@inline
+priv fn first(n: i32) -> simd<bool, 8> { std.simd.u32x8.from_array(STEPS) < eight(n.to_u32()) }
+
+/// The largest whole numbers not above `x`, as `i32` bits.
+@inline
+priv fn floors(x: simd<f32, 8>) -> simd<u32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    for i in 0u64..8 { a[i] = a[i].floor() }
+    whole(std.simd.f32x8.from_array(a))
+}
+/// `x` without its fraction, as `i32` bits.
+@inline
+priv fn whole(x: simd<f32, 8>) -> simd<u32, 8> {
+    let a = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(x))
+    let o: [u32; 8] = [0; 8]
+    for i in 0u64..8 { o[i] = a[i].to_u32() }
+    std.simd.u32x8.from_array(o)
+}
+/// `x` between 0 and `top`, as whole numbers; NaN is 0.
+@inline
+priv fn between(x: simd<f32, 8>, top: f32) -> simd<u32, 8> {
+    let lo = std.simd.f32x8.select(x > eightf(0.0), x, eightf(0.0))
+    whole(std.simd.f32x8.select(lo < eightf(top), lo, eightf(top)))
+}
+
+/// `expand` for eight.
 @inline
 @overflow(wrap)
-priv fn texel(m: Mem, clut: [u8; 1024], p: Pipe, l: Level, x: u32, y: u32) -> u32 {
-    match p.tex_fmt {
-        0 | 1 | 2 => expand(m.r16(l.at + offset(p, l, x, y, 1)), p.tex_fmt)
-        3 => m.r32(l.at + offset(p, l, x, y, 2))
-        4 => {
-            let b = m.r8(l.at + if p.swizzled { swizzle(x >> 1, y, l.stride >> 1) } else { y * (l.stride >> 1) + (x >> 1) })
-            look_up(clut, p, if x & 1 == 1 { b >> 4 } else { b & 15 })
+priv fn widen(p: simd<u32, 8>, fmt: u32) -> simd<u32, 8> {
+    let five = eight(31)
+    match fmt {
+        0 => {
+            let (r, g, b) = (p & five, (p >> 5) & eight(63), (p >> 11) & five)
+            (r << 3) | (r >> 2) | (((g << 2) | (g >> 4)) << 8) | (((b << 3) | (b >> 2)) << 16) | eight(0xff000000)
         }
-        5 => look_up(clut, p, m.r8(l.at + offset(p, l, x, y, 0)))
-        6 => look_up(clut, p, m.r16(l.at + offset(p, l, x, y, 1)))
-        7 => look_up(clut, p, m.r32(l.at + offset(p, l, x, y, 2)))
-        _ => dxt(m, p.tex_fmt, l, x, y)
+        1 => {
+            let (r, g, b) = (p & five, (p >> 5) & five, (p >> 10) & five)
+            (r << 3) | (r >> 2) | (((g << 3) | (g >> 2)) << 8) | (((b << 3) | (b >> 2)) << 16) | ((p >> 15 & eight(1)) * eight(0xff000000))
+        }
+        2 => {
+            let x = (p & eight(15)) | ((p & eight(0xf0)) << 4) | ((p & eight(0xf00)) << 8) | ((p & eight(0xf000)) << 12)
+            x | (x << 4)
+        }
+        _ => p
+    }
+}
+
+// Textures.
+
+/// The bytes, halves or words at `at`, which lie inside `part`.
+@inline
+@overflow(wrap)
+priv fn gather(part: [u8], at: simd<u32, 8>, log: u32) -> simd<u32, 8> {
+    let k = std.simd.u32x8.to_array(at)
+    let o: [u32; 8] = [0; 8]
+    match log {
+        0 => for i in 0u64..8 { o[i] = part[k[i].to_u64()].to_u32() }
+        1 => for i in 0u64..8 { o[i] = std.bytes.load_u16_le(part, k[i].to_u64()).to_u32() }
+        _ => for i in 0u64..8 { o[i] = std.bytes.load_u32_le(part, k[i].to_u64()) }
+    }
+    std.simd.u32x8.from_array(o)
+}
+
+/// The bytes, halves or words at eight addresses in the texture that starts at `start`.
+@inline
+@overflow(wrap)
+priv fn fetch(m: Mem, start: u32, at: simd<u32, 8>, log: u32) -> simd<u32, 8> {
+    let low = (1u32 << log) - 1
+    if start - RAM_BASE < RAM_SIZE { return gather(m.b[0..VRAM_OFF.to_u64()], at & eight((RAM_SIZE - 1) & ~low), log) }
+    if start - 0x04000000 < 0x00800000 { return gather(m.b[VRAM_OFF.to_u64()..SPAD_OFF.to_u64()], at & eight(0x1fffff & ~low), log) }
+    if start - 0x00010000 < 0x4000 { return gather(m.b[SPAD_OFF.to_u64()..SINK_OFF.to_u64()], at & eight(0x3fff & ~low), log) }
+    eight(0)
+}
+
+/// The texels at `(x, y)`, already wrapped into the level.
+@inline
+@overflow(wrap)
+priv fn texels(m: Mem, pal: [u32; 512], p: Pipe, l: Level, x: simd<u32, 8>, y: simd<u32, 8>) -> simd<u32, 8> {
+    match p.tex_fmt {
+        0 | 1 | 2 => widen(fetch(m, l.at, offset(p, l, x, y, 1), 1), p.tex_fmt)
+        3 => fetch(m, l.at, offset(p, l, x, y, 2), 2)
+        4 => {
+            let half = eight(l.stride >> 1)
+            let b = fetch(m, l.at, eight(l.at) + if p.swizzled { swizzle(x >> 1, y, half) } else { y * half + (x >> 1) }, 0)
+            look_up(pal, p, pick((x & eight(1)) == eight(1), b >> 4, b & eight(15)))
+        }
+        5 => look_up(pal, p, fetch(m, l.at, offset(p, l, x, y, 0), 0))
+        6 => look_up(pal, p, fetch(m, l.at, offset(p, l, x, y, 1), 1))
+        7 => look_up(pal, p, fetch(m, l.at, offset(p, l, x, y, 2), 2))
+        _ => {
+            let (xs, ys) = (std.simd.u32x8.to_array(x), std.simd.u32x8.to_array(y))
+            for i in 0u64..8 { xs[i] = dxt(m, p.tex_fmt, l, xs[i], ys[i]) }
+            std.simd.u32x8.from_array(xs)
+        }
     }
 }
 
 /// Swizzled textures are stored as 16-byte by 8-line blocks.
 @inline
 @overflow(wrap)
-priv fn swizzle(bx: u32, y: u32, pitch: u32) -> u32 { (y & ~7) * pitch + (bx & ~15) * 8 + (y & 7) * 16 + (bx & 15) }
-
-@inline
-@overflow(wrap)
-priv fn offset(p: Pipe, l: Level, x: u32, y: u32, log: u32) -> u32 {
-    if p.swizzled { swizzle(x << log, y, l.stride << log) } else { (y * l.stride + x) << log }
+priv fn swizzle(bx: simd<u32, 8>, y: simd<u32, 8>, pitch: simd<u32, 8>) -> simd<u32, 8> {
+    (y & eight(~7)) * pitch + ((bx & eight(~15)) << 3) + ((y & eight(7)) << 4) + (bx & eight(15))
 }
 
 @inline
 @overflow(wrap)
-priv fn look_up(clut: [u8; 1024], p: Pipe, raw: u32) -> u32 {
-    let i = (((raw >> p.clut_shift) & p.clut_mask) | p.clut_start) & (if p.clut_fmt == 3 { 0xff } else { 0x1ff })
-    if p.clut_fmt == 3 {
-        let k = i.to_u64() * 4
-        clut[k].to_u32() | (clut[k + 1].to_u32() << 8) | (clut[k + 2].to_u32() << 16) | (clut[k + 3].to_u32() << 24)
-    } else {
-        let k = i.to_u64() * 2
-        expand(clut[k].to_u32() | (clut[k + 1].to_u32() << 8), p.clut_fmt)
-    }
+priv fn offset(p: Pipe, l: Level, x: simd<u32, 8>, y: simd<u32, 8>, log: u32) -> simd<u32, 8> {
+    eight(l.at) + if p.swizzled { swizzle(x << log, y, eight(l.stride << log)) } else { (y * eight(l.stride) + x) << log }
+}
+
+@inline
+@overflow(wrap)
+priv fn look_up(pal: [u32; 512], p: Pipe, raw: simd<u32, 8>) -> simd<u32, 8> {
+    let i = ((raw >> p.clut_shift) & eight(p.clut_mask)) | eight(p.clut_start)
+    let k = std.simd.u32x8.to_array(i & eight(if p.clut_fmt == 3 { 0xff } else { 0x1ff }))
+    for i in 0u64..8 { k[i] = pal[(k[i] & 0x1ff).to_u64()] }
+    std.simd.u32x8.from_array(k)
 }
 
 /// Red, green or blue of a DXT color, whose red is on top.
@@ -250,49 +336,58 @@ priv fn dxt(m: Mem, fmt: u32, l: Level, x: u32, y: u32) -> u32 {
 
 @inline
 @overflow(wrap)
-priv fn wrap(i: i32, n: i32, clamp: bool) -> u32 {
-    (if clamp { if i < 0 { 0 } else if i >= n { n - 1 } else { i } } else { i & (n - 1) }).to_u32()
+priv fn wrap(i: simd<u32, 8>, n: i32, clamp: bool) -> simd<u32, 8> {
+    let top = eight((n - 1).to_u32())
+    // What is below 0 looks huge.
+    if clamp { pick(i > eight(0x7fffffff), eight(0), least(i, top)) } else { i & top }
 }
 
 /// Samples at `(u, v)`, in texels of level 0.
+@inline
 @overflow(wrap)
-priv fn sample(m: Mem, clut: [u8; 1024], p: Pipe, u: f32, v: f32, level: u64, linear: bool) -> u32 {
-    let l = p.levels[level]
-    let k = 1.0 / (1u32 << level.to_u32()).to_f32()
+priv fn sample(m: Mem, pal: [u32; 512], p: Pipe, u: simd<f32, 8>, v: simd<f32, 8>, level: u64, linear: bool) -> simd<u32, 8> {
+    let l = p.levels[level & 7]
+    let k = eightf(1.0 / (1u32 << level.to_u32()).to_f32())
     // Projected coordinates come out a touch low on the hardware.
-    let off = if p.through { 0.0 } else { 0.004 }
-    let u = if u > 0.0 { u * k - off } else { u * k }
-    let v = if v > 0.0 { v * k - off } else { v * k }
-    if !linear {
-        return texel(m, clut, p, l, wrap(u.floor().to_i32(), l.w, p.clamp_u), wrap(v.floor().to_i32(), l.h, p.clamp_v))
-    }
+    let off = eightf(if p.through { 0.0 } else { 0.004 })
+    let (su, sv) = (u * k, v * k)
+    let su = std.simd.f32x8.select(u > eightf(0.0), su - off, su)
+    let sv = std.simd.f32x8.select(v > eightf(0.0), sv - off, sv)
+    if !linear { return texels(m, pal, p, l, wrap(floors(su), l.w, p.clamp_u), wrap(floors(sv), l.h, p.clamp_v)) }
     // Four bits of position between texel centers.
-    let fu = (u * 256.0).floor().to_i32() - 128
-    let fv = (v * 256.0).floor().to_i32() - 128
-    let (x, y) = (fu >> 8, fv >> 8)
-    let a = ((fu >> 4) & 15).to_u32()
-    let b = ((fv >> 4) & 15).to_u32()
-    let (x0, x1) = (wrap(x, l.w, p.clamp_u), wrap(x + 1, l.w, p.clamp_u))
-    let (y0, y1) = (wrap(y, l.h, p.clamp_v), wrap(y + 1, l.h, p.clamp_v))
-    let c00 = texel(m, clut, p, l, x0, y0)
-    let c10 = texel(m, clut, p, l, x1, y0)
-    let c01 = texel(m, clut, p, l, x0, y1)
-    let c11 = texel(m, clut, p, l, x1, y1)
-    let (w00, w10, w01, w11) = ((16 - a) * (16 - b), a * (16 - b), (16 - a) * b, a * b)
-    let rb = ((c00 & 0xff00ff).to_u64() * w00.to_u64() + (c10 & 0xff00ff).to_u64() * w10.to_u64()
-        + (c01 & 0xff00ff).to_u64() * w01.to_u64() + (c11 & 0xff00ff).to_u64() * w11.to_u64()) >> 8
-    let ga = (((c00 >> 8) & 0xff00ff).to_u64() * w00.to_u64() + ((c10 >> 8) & 0xff00ff).to_u64() * w10.to_u64()
-        + ((c01 >> 8) & 0xff00ff).to_u64() * w01.to_u64() + ((c11 >> 8) & 0xff00ff).to_u64() * w11.to_u64()) >> 8
-    (rb.to_u32() & 0xff00ff) | ((ga.to_u32() & 0xff00ff) << 8)
+    let fu = floors(su * eightf(256.0)) - eight(128)
+    let fv = floors(sv * eightf(256.0)) - eight(128)
+    let (x, y) = (sar(fu), sar(fv))
+    let a = (fu >> 4) & eight(15)
+    let b = (fv >> 4) & eight(15)
+    let (x0, y0) = (wrap(x, l.w, p.clamp_u), wrap(y, l.h, p.clamp_v))
+    let c00 = texels(m, pal, p, l, x0, y0)
+    // On the centers, as in most 2D drawing, the others count for nothing.
+    if std.simd.boolx8.all((a | b) == eight(0)) { return c00 }
+    let (x1, y1) = (wrap(x + eight(1), l.w, p.clamp_u), wrap(y + eight(1), l.h, p.clamp_v))
+    let c10 = texels(m, pal, p, l, x1, y0)
+    let c01 = texels(m, pal, p, l, x0, y1)
+    let c11 = texels(m, pal, p, l, x1, y1)
+    let (na, nb) = (eight(16) - a, eight(16) - b)
+    let (w00, w10, w01, w11) = (na * nb, a * nb, na * b, a * b)
+    let two = eight(0xff00ff)
+    let rb = ((c00 & two) * w00 + (c10 & two) * w10 + (c01 & two) * w01 + (c11 & two) * w11) >> 8
+    let ga = ((c00 >> 8) & two) * w00 + ((c10 >> 8) & two) * w10 + ((c01 >> 8) & two) * w01 + ((c11 >> 8) & two) * w11
+    (rb & two) | (ga & eight(0xff00ff00))
 }
+
+/// `x >> 8` for `i32` bits.
+@inline
+@overflow(wrap)
+priv fn sar(x: simd<u32, 8>) -> simd<u32, 8> { (x >> 8) | ((eight(0) - (x >> 31)) << 24) }
 
 // Pixels.
 
 @inline
-priv fn passes(func: u32, a: u32, b: u32) -> bool {
+priv fn passes(func: u32, a: simd<u32, 8>, b: simd<u32, 8>) -> simd<bool, 8> {
     match func {
-        0 => false
-        1 => true
+        0 => all_of(false)
+        1 => all_of(true)
         2 => a == b
         3 => a != b
         4 => a < b
@@ -303,93 +398,124 @@ priv fn passes(func: u32, a: u32, b: u32) -> bool {
 }
 
 /// What the stencil becomes; `fmt` limits how fine its steps are.
+@inline
 @overflow(wrap)
-priv fn stencil_op(op: u32, s: u32, r: u32, fmt: u32) -> u32 {
-    let one = match fmt {
+priv fn stencil_op(op: u32, s: simd<u32, 8>, r: u32, fmt: u32) -> simd<u32, 8> {
+    let one = eight(match fmt {
         1 => 0xffu32
         2 => 0x11
         _ => 1
-    }
+    })
     match op {
-        1 => 0
-        2 => r
-        3 => ~s & 0xff
-        4 => if s + one > 255 { 255 } else { s + one }
-        5 => if s < one { 0 } else { s - one }
+        1 => eight(0)
+        2 => eight(r)
+        3 => ~s & eight(0xff)
+        4 => least(s + one, eight(255))
+        5 => pick(s < one, eight(0), s - one)
         _ => s
     }
 }
 
+/// Eight pixels of the framebuffer or halves of the depth buffer at `at` in video RAM, which comes round.
 @inline
 @overflow(wrap)
-priv fn load(m: Mem, p: Pipe, at: u32) -> u32 {
-    if p.fb_fmt == 3 { m.r32(at) } else {
-        let c = expand(m.r16(at), p.fb_fmt)
-        // 565 has no stencil.
-        if p.fb_fmt == 0 { c & 0x00ffffff } else { c }
+priv fn load(m: Mem, at: u32, wide: bool) -> simd<u32, 8> {
+    let k = VRAM_OFF.to_u64() + (at & 0x1fffff).to_u64()
+    if at & 0x1fffff > 0x1fffe0 {
+        let o: [u32; 8] = [0; 8]
+        for i in 0u32..8 { o[i.to_u64()] = if wide { m.r32(at + i * 4) } else { m.r16(at + i * 2) } }
+        return std.simd.u32x8.from_array(o)
     }
+    if wide { return std.simd.u32x8.load(m.b, k) }
+    let s = m.b[k..k + 16]
+    let o: [u32; 8] = [0; 8]
+    for i in 0u64..8 { o[i] = std.bytes.load_u16_le(s, i * 2).to_u32() }
+    std.simd.u32x8.from_array(o)
 }
 
 @inline
 @overflow(wrap)
-priv fn store(mut m: Mem, p: Pipe, at: u32, c: u32) {
-    match p.fb_fmt {
-        0 => m.w16(at, ((c >> 3) & 31) | ((c >> 5) & 0x7e0) | ((c >> 8) & 0xf800))
-        1 => m.w16(at, ((c >> 3) & 31) | ((c >> 6) & 0x3e0) | ((c >> 9) & 0x7c00) | ((c >> 16) & 0x8000))
-        2 => m.w16(at, ((c >> 4) & 15) | ((c >> 8) & 0xf0) | ((c >> 12) & 0xf00) | ((c >> 16) & 0xf000))
-        _ => m.w32(at, c)
+priv fn store(mut m: Mem, at: u32, wide: bool, v: simd<u32, 8>) {
+    let k = VRAM_OFF.to_u64() + (at & 0x1fffff).to_u64()
+    let a = std.simd.u32x8.to_array(v)
+    if at & 0x1fffff > 0x1fffe0 {
+        for i in 0u32..8 { if wide { m.w32(at + i * 4, a[i.to_u64()]) } else { m.w16(at + i * 2, a[i.to_u64()]) } }
+        return
+    }
+    if wide {
+        std.simd.u32x8.store(v, mut m.b, k)
+        return
+    }
+    let o: [u32; 4] = [0; 4]
+    for i in 0u64..4 { o[i] = (a[i * 2] & 0xffff) | (a[i * 2 + 1] << 16) }
+    std.simd.u32x4.store(std.simd.u32x4.from_array(o), mut m.b, k)
+}
+
+/// 8888 to a framebuffer format.
+@inline
+@overflow(wrap)
+priv fn narrow(c: simd<u32, 8>, fmt: u32) -> simd<u32, 8> {
+    match fmt {
+        0 => ((c >> 3) & eight(31)) | ((c >> 5) & eight(0x7e0)) | ((c >> 8) & eight(0xf800))
+        1 => ((c >> 3) & eight(31)) | ((c >> 6) & eight(0x3e0)) | ((c >> 9) & eight(0x7c00)) | ((c >> 16) & eight(0x8000))
+        2 => ((c >> 4) & eight(15)) | ((c >> 8) & eight(0xf0)) | ((c >> 12) & eight(0xf00)) | ((c >> 16) & eight(0xf000))
+        _ => c
     }
 }
 
-/// A blend factor for one channel; `s` and `d` are its values, `sa` and `da` the alphas.
+/// A blend factor for one channel; `other` is the other color's value, `sa` and `da` the alphas.
 @inline
 @overflow(wrap)
-priv fn factor(kind: u32, other: u32, sa: u32, da: u32, fix: u32) -> u32 {
+priv fn factor(kind: u32, other: simd<u32, 8>, sa: simd<u32, 8>, da: simd<u32, 8>, fix: u32) -> simd<u32, 8> {
+    let one = eight(255)
     match kind {
         0 => other
-        1 => 255 - other
+        1 => one - other
         2 => sa
-        3 => 255 - sa
+        3 => one - sa
         4 => da
-        5 => 255 - da
+        5 => one - da
         // Doubled alphas may exceed one.
-        6 => sa * 2
-        7 => 255 - std.num.min(sa * 2, 255)
-        8 => da * 2
-        9 => 255 - std.num.min(da * 2, 255)
-        _ => fix
+        6 => sa << 1
+        7 => one - least(sa << 1, one)
+        8 => da << 1
+        9 => one - least(da << 1, one)
+        _ => eight(fix)
     }
 }
 
+@inline
 @overflow(wrap)
-priv fn blended(p: Pipe, s: u32, d: u32) -> u32 {
+priv fn blended(p: Pipe, s: simd<u32, 8>, d: simd<u32, 8>) -> simd<u32, 8> {
     let sa = s >> 24
     let da = d >> 24
-    let out = s & 0xff000000
+    let out = s & eight(0xff000000)
+    let one = eight(1)
     for i in 0u32..3 {
         let sh = i * 8
-        let a = (s >> sh) & 0xff
-        let b = (d >> sh) & 0xff
+        let a = (s >> sh) & eight(0xff)
+        let b = (d >> sh) & eight(0xff)
         let fa = factor(p.src_factor, b, sa, da, (p.src_fix >> sh) & 0xff)
         let fb = factor(p.dst_factor, a, sa, da, (p.dst_fix >> sh) & 0xff)
-        let x = (a * 2 + 1) * (fa * 2 + 1) / 1024
-        let y = (b * 2 + 1) * (fb * 2 + 1) / 1024
+        let x = (((a << 1) | one) * ((fa << 1) | one)) >> 10
+        let y = (((b << 1) | one) * ((fb << 1) | one)) >> 10
         let v = match p.equation {
             0 => x + y
-            1 => if x > y { x - y } else { 0 }
-            2 => if y > x { y - x } else { 0 }
-            3 => std.num.min(a, b)
-            4 => std.num.max(a, b)
-            _ => if a > b { a - b } else { b - a }
+            1 => std.simd.u32x8.sat_sub(x, y)
+            2 => std.simd.u32x8.sat_sub(y, x)
+            3 => least(a, b)
+            4 => std.simd.u32x8.max(a, b)
+            _ => std.simd.u32x8.max(a, b) - least(a, b)
         }
-        out = out | (std.num.min(v, 255) << sh)
+        out = out | (least(v, eight(255)) << sh)
     }
     out
 }
 
-priv fn logic(op: u32, s: u32, d: u32) -> u32 {
+@inline
+priv fn logic(op: u32, s: simd<u32, 8>, d: simd<u32, 8>) -> simd<u32, 8> {
     let r = match op {
-        0 => 0u32
+        0 => eight(0)
         1 => s & d
         2 => s & ~d
         3 => s
@@ -404,21 +530,22 @@ priv fn logic(op: u32, s: u32, d: u32) -> u32 {
         12 => ~s
         13 => ~s | d
         14 => ~(s & d)
-        _ => 0xffffffff
+        _ => eight(0xffffffff)
     }
-    (r & 0x00ffffff) | (s & 0xff000000)
+    (r & eight(0x00ffffff)) | (s & eight(0xff000000))
 }
 
 /// Combines the texture and the vertex color.
+@inline
 @overflow(wrap)
-priv fn textured(p: Pipe, t: u32, c: u32) -> u32 {
-    // White times the texture is the texture: most 2D drawing.
-    if c == 0xffffffff && p.func == 0 && !p.double { return if p.func_alpha { t } else { t | 0xff000000 } }
+priv fn textured(p: Pipe, t: simd<u32, 8>, c: simd<u32, 8>) -> simd<u32, 8> {
     let ta = t >> 24
     let ca = c >> 24
+    let one = eight(1)
+    let ff = eight(255)
     let a = if !p.func_alpha { ca } else {
         match p.func {
-            0 | 2 | 4 => ta * (ca + 1) / 256
+            0 | 2 | 4 => (ta * (ca + one)) >> 8
             1 => ca
             _ => ta
         }
@@ -426,87 +553,103 @@ priv fn textured(p: Pipe, t: u32, c: u32) -> u32 {
     let out = a << 24
     for i in 0u32..3 {
         let sh = i * 8
-        let x = (t >> sh) & 0xff
-        let y = (c >> sh) & 0xff
-        let z = (p.env >> sh) & 0xff
+        let x = (t >> sh) & ff
+        let y = (c >> sh) & ff
         let v = match p.func {
-            0 => if p.double { x * (y + 1) / 128 } else { x * (y + 1) / 256 }
-            1 => if p.func_alpha { (y * (255 - ta) + x * ta + 255) / 256 } else { x }
-            2 => (y * (255 - x) + z * x + 255) / 256
+            0 => (x * (y + one)) >> (if p.double { 7 } else { 8 })
+            1 => if p.func_alpha { (y * (ff - ta) + x * ta + ff) >> 8 } else { x }
+            2 => (y * (ff - x) + eight((p.env >> sh) & 0xff) * x + ff) >> 8
             3 => x
             _ => x + y
         }
-        if p.double && p.func != 0 { v = v * 2 }
-        out = out | (std.num.min(v, 255) << sh)
+        if p.double && p.func != 0 { v = v << 1 }
+        out = out | (least(v, ff) << sh)
     }
     out
 }
 
-/// Runs one pixel through the tests, blending and masks. `c` and `s` are 8888 colors.
+/// What is known of eight pixels before the texture: depth, 8888 colors, fog and texture coordinates.
+@derive(Copy)
+priv struct Lanes {
+    z: simd<u32, 8>
+    c: simd<u32, 8>
+    s: simd<u32, 8>
+    fog: simd<u32, 8>
+    u: simd<f32, 8>
+    v: simd<f32, 8>
+}
+
+/// Runs those of the eight pixels from `(x, y)` on that are `on` through the tests, blending and masks.
 @inline
 @overflow(wrap)
-priv fn pixel(mut m: Mem, clut: [u8; 1024], p: Pipe, x: i32, y: i32, z: u32, c: u32, s: u32, fog: u32, uv: (f32, f32), level: u64, linear: bool) {
+priv fn pixels(mut m: Mem, pal: [u32; 512], p: Pipe, x: i32, y: i32, on: simd<bool, 8>, q: Lanes, spec: bool, level: u64, linear: bool) {
+    let wide = p.fb_fmt == 3
     let n = y.to_u32() * p.fb_w + x.to_u32()
-    let at = p.fb + (if p.fb_fmt == 3 { n * 4 } else { n * 2 })
+    let at = p.fb + (if wide { n * 4 } else { n * 2 })
     let zat = p.zb + (y.to_u32() * p.zb_w + x.to_u32()) * 2
+    let c = q.c
     if p.clear {
-        if p.clear_depth { m.w16(zat, z) }
-        if p.keep != 0xffffffff { store(mut m, p, at, if p.keep == 0 { c } else { (c & ~p.keep) | (load(m, p, at) & p.keep) }) }
+        if p.clear_depth { store(mut m, zat, false, pick(on, q.z, load(m, zat, false))) }
+        if p.keep != 0xffffffff {
+            let raw = load(m, at, wide)
+            if p.keep != 0 { c = (c & eight(~p.keep)) | (held(raw, p.fb_fmt) & eight(p.keep)) }
+            store(mut m, at, wide, pick(on, narrow(c, p.fb_fmt), raw))
+        }
         return
     }
-    let c = c
-    if p.tex { c = textured(p, sample(m, clut, p, uv.0, uv.1, level, linear), c) }
-    if s != 0 {
-        let sum = 0u32
-        for i in 0u32..3 { sum = sum | (std.num.min(((c >> (i * 8)) & 0xff) + ((s >> (i * 8)) & 0xff), 255) << (i * 8)) }
-        c = (c & 0xff000000) | sum
+    let on = on
+    if p.tex { c = textured(p, sample(m, pal, p, q.u, q.v, level, linear), c) }
+    if spec {
+        let sum = eight(0)
+        for i in 0u32..3 { sum = sum | (least(((c >> (i * 8)) & eight(0xff)) + ((q.s >> (i * 8)) & eight(0xff)), eight(255)) << (i * 8)) }
+        c = (c & eight(0xff000000)) | sum
     }
     if p.fog {
-        let v = c & 0xff000000
-        for i in 0u32..3 { v = v | ((((c >> (i * 8)) & 0xff) * fog + ((p.fog_color >> (i * 8)) & 0xff) * (255 - fog) + 255) / 256 << (i * 8)) }
+        let v = c & eight(0xff000000)
+        let rest = eight(255) - q.fog
+        for i in 0u32..3 {
+            v = v | (((((c >> (i * 8)) & eight(0xff)) * q.fog + eight((p.fog_color >> (i * 8)) & 0xff) * rest + eight(255)) >> 8) << (i * 8))
+        }
         c = v
     }
-    if p.color_test != 1 {
-        let hit = c & p.color_mask == p.color_ref & p.color_mask
-        if !(match p.color_test { 0 => false, 2 => hit, _ => !hit }) { return }
-    }
-    if p.alpha_test != 1 && !passes(p.alpha_test, (c >> 24) & p.alpha_mask, p.alpha_ref & p.alpha_mask) { return }
-    if p.plain {
-        if p.z_write { m.w16(zat, z) }
-        store(mut m, p, at, if p.fb_fmt == 0 { c } else { (c & 0x00ffffff) | (load(m, p, at) & 0xff000000) })
-        return
-    }
-    let old = if p.stencil || p.blend || p.logic != 3 || p.keep != 0 || p.fb_fmt != 0 { load(m, p, at) } else { 0 }
+    if p.color_test != 1 { on = on & passes(p.color_test, c & eight(p.color_mask), eight(p.color_ref & p.color_mask)) }
+    if p.alpha_test != 1 { on = on & passes(p.alpha_test, (c >> 24) & eight(p.alpha_mask), eight(p.alpha_ref & p.alpha_mask)) }
+    if std.simd.boolx8.bitmask(on) == 0 { return }
+    let raw = load(m, at, wide)
+    let old = held(raw, p.fb_fmt)
     // The framebuffer's alpha is the stencil; only the stencil unit changes it.
     let st = old >> 24
-    let depth_ok = p.z_func == 1 || passes(p.z_func, z, m.r16(zat))
+    let hit = on
+    let had = if p.z_func != 1 || p.z_write { load(m, zat, false) } else { eight(0) }
+    if p.z_func != 1 { hit = hit & passes(p.z_func, q.z, had) }
     if p.stencil {
-        if !passes(p.stencil_func, p.stencil_ref & p.stencil_mask, st & p.stencil_mask) {
-            st = stencil_op(p.ops[0], st, p.stencil_ref, p.fb_fmt)
-            let k = p.keep >> 24
-            store(mut m, p, at, (old & 0x00ffffff) | (((st & ~k) | ((old >> 24) & k)) << 24))
-            return
-        }
-        st = stencil_op(if depth_ok { p.ops[2] } else { p.ops[1] }, st, p.stencil_ref, p.fb_fmt)
-        if !depth_ok {
-            let k = p.keep >> 24
-            store(mut m, p, at, (old & 0x00ffffff) | (((st & ~k) | ((old >> 24) & k)) << 24))
-            return
-        }
-    } else if !depth_ok { return }
-    if p.z_write { m.w16(zat, z) }
+        let ok = passes(p.stencil_func, eight(p.stencil_ref & p.stencil_mask), st & eight(p.stencil_mask))
+        let deep = pick(hit, stencil_op(p.ops[2], st, p.stencil_ref, p.fb_fmt), stencil_op(p.ops[1], st, p.stencil_ref, p.fb_fmt))
+        st = pick(ok, deep, stencil_op(p.ops[0], st, p.stencil_ref, p.fb_fmt))
+        hit = hit & ok
+    } else { on = hit }
+    if p.z_write { store(mut m, zat, false, pick(hit, q.z, had)) }
     if p.blend { c = blended(p, c, old) }
     if p.dither {
         let row = p.dith[(y & 3).to_u64()]
-        let v = (((row >> ((x & 3).to_u32() * 4)) & 15) << 28).to_i32() >> 28
-        let q = 0u32
-        for i in 0u32..3 { q = q | (std.num.clamp(((c >> (i * 8)) & 0xff).to_i32() + v, 0, 255).to_u32() << (i * 8)) }
-        c = (c & 0xff000000) | q
+        let k: [u32; 8] = [0; 8]
+        for i in 0u32..8 { k[i.to_u64()] = (((row >> (((x.to_u32() + i) & 3) * 4)) & 15) ^ 8) }
+        // Four signed bits: add 8 more, then take it away again.
+        let k = std.simd.u32x8.from_array(k)
+        let v = eight(0)
+        for i in 0u32..3 { v = v | (least(std.simd.u32x8.sat_sub(((c >> (i * 8)) & eight(0xff)) + k, eight(8)), eight(255)) << (i * 8)) }
+        c = (c & eight(0xff000000)) | v
     }
     if p.logic != 3 { c = logic(p.logic, c, old) }
-    c = (c & 0x00ffffff) | (st << 24)
-    store(mut m, p, at, if p.keep == 0 { c } else { (c & ~p.keep) | (old & p.keep) })
+    if p.stencil { c = pick(hit, c, old) }
+    c = (c & eight(0x00ffffff)) | (st << 24)
+    if p.keep != 0 { c = (c & eight(~p.keep)) | (old & eight(p.keep)) }
+    store(mut m, at, wide, pick(on, narrow(c, p.fb_fmt), raw))
 }
+
+/// Framebuffer pixels as 8888; 565 has no stencil.
+@inline
+priv fn held(raw: simd<u32, 8>, fmt: u32) -> simd<u32, 8> { if fmt == 0 { widen(raw, 0) & eight(0x00ffffff) } else { widen(raw, fmt) } }
 
 @inline
 @overflow(wrap)
@@ -529,16 +672,17 @@ priv fn lod(p: Pipe, texels: f32) -> (u64, bool) {
 }
 
 @overflow(wrap)
-pub fn point(mut m: Mem, clut: [u8; 1024], p: Pipe, v: Vert) {
+pub fn point(mut m: Mem, pal: [u32; 512], p: Pipe, v: Vert) {
     let x = v.x.floor().to_i32()
     let y = v.y.floor().to_i32()
     if x < p.x0 || x > p.x1 || y < p.y0 || y > p.y1 { return }
     let q = if v.q == 0.0 { 1.0 } else { 1.0 / v.q }
-    pixel(mut m, clut, p, x, y, depth(v.z), pack(v.c), pack(v.s), (v.fog * 255.0).to_u32(), (v.u * q, v.v * q), 0, p.linear_mag)
+    let l = Lanes { z: eight(depth(v.z)), c: eight(pack(v.c)), s: eight(pack(v.s)), fog: eight((v.fog * 255.0).to_u32()), u: eightf(v.u * q), v: eightf(v.v * q) }
+    pixels(mut m, pal, p, x, y, first(1), l, true, 0, p.linear_mag)
 }
 
 @overflow(wrap)
-pub fn line(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b: Vert) {
+pub fn line(mut m: Mem, pal: [u32; 512], p: Pipe, a: Vert, b: Vert) {
     let dx = b.x - a.x
     let dy = b.y - a.y
     let steps = std.num.min(std.num.max(dx.abs(), dy.abs()).ceil(), 8192.0).to_u32()
@@ -558,13 +702,13 @@ pub fn line(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b: Vert) {
             v.v = (a.v * a.w + (b.v * b.w - a.v * a.w) * t) / d
             v.q = 1.0
         }
-        point(mut m, clut, p, v)
+        point(mut m, pal, p, v)
     }
 }
 
 /// A rectangle between two corners. The second gives color, depth and fog. Returns its pixels.
 @overflow(wrap)
-pub fn sprite(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b: Vert) -> u64 {
+pub fn sprite(mut m: Mem, pal: [u32; 512], p: Pipe, a: Vert, b: Vert) -> u64 {
     let z = depth(b.z)
     if !p.through && !p.clamp && (b.z < p.z_min || b.z > p.z_max) { return 0 }
     let (left, right) = if a.x < b.x { (a.x, b.x) } else { (b.x, a.x) }
@@ -587,15 +731,19 @@ pub fn sprite(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b: Vert) -> u64 {
     let h = b.y - a.y
     let (dux, dvy) = if turned { ((bu - au) / h, (bv - av) / w) } else { ((bu - au) / w, (bv - av) / h) }
     let (level, linear) = if p.tex { lod(p, std.num.max(dux.abs(), dvy.abs())) } else { (0u64, false) }
+    let q = Lanes { z: eight(z), c: eight(c), s: eight(s), fog: eight(fog), u: eightf(0.0), v: eightf(0.0) }
     let y = y0
     while y <= y1 {
-        let fy = y.to_f32() + 0.5 - a.y
+        let fy = eightf(y.to_f32() + 0.5 - a.y)
         let x = x0
         while x <= x1 {
-            let fx = x.to_f32() + 0.5 - a.x
-            let uv = if turned { (au + fy * dux, av + fx * dvy) } else { (au + fx * dux, av + fy * dvy) }
-            pixel(mut m, clut, p, x, y, z, c, s, fog, uv, level, linear)
-            x += 1
+            if p.tex {
+                let fx = eightf(x.to_f32()) + std.simd.f32x8.from_array(STEPSF) + eightf(0.5) - eightf(a.x)
+                q.u = eightf(au) + (if turned { fy } else { fx }) * eightf(dux)
+                q.v = eightf(av) + (if turned { fx } else { fy }) * eightf(dvy)
+            }
+            pixels(mut m, pal, p, x, y, first(x1 - x + 1), q, s != 0, level, linear)
+            x += 8
         }
         y += 1
     }
@@ -603,7 +751,7 @@ pub fn sprite(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b: Vert) -> u64 {
 }
 
 /// A pixel exactly on an edge belongs to the triangle whose left or top that edge is.
-priv fn bias(dx: i32, dy: i32) -> i64 { if dy < 0 || (dy == 0 && dx > 0) { 0 } else { -1 } }
+priv fn bias(dx: i32, dy: i32) -> f64 { if dy < 0 || (dy == 0 && dx > 0) { 0.0 } else { 1.0 } }
 
 /// Twice the area of the triangle from the edge `s` to `e` to `p`.
 @inline
@@ -618,7 +766,7 @@ priv fn fix(x: f32) -> i32 { (x * 16.0).floor().to_i32() }
 
 /// Draws a triangle and returns its pixels.
 @overflow(wrap)
-pub fn triangle(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b0: Vert, c0: Vert) -> u64 {
+pub fn triangle(mut m: Mem, pal: [u32; 512], p: Pipe, a: Vert, b0: Vert, c0: Vert) -> u64 {
     let b = b0
     let c = c0
     if !p.through && !p.clamp {
@@ -643,11 +791,12 @@ pub fn triangle(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b0: Vert, c0: Ve
     let px = x0 * 16 + 8
     let py = y0 * 16 + 8
     let (ba, bb, bc) = (bias(cx - bx, cy - by), bias(ax - cx, ay - cy), bias(bx - ax, by - ay))
-    let ra = edge(bx, by, cx, cy, px, py)
-    let rb = edge(cx, cy, ax, ay, px, py)
-    let rc = edge(ax, ay, bx, by, px, py)
-    let (dax, dbx, dcx) = ((by - cy).to_i64() * 16, (cy - ay).to_i64() * 16, (ay - by).to_i64() * 16)
-    let (day, dby, dcy) = ((cx - bx).to_i64() * 16, (ax - cx).to_i64() * 16, (bx - ax).to_i64() * 16)
+    // Whole numbers up to 2^53 are exact.
+    let ra = edge(bx, by, cx, cy, px, py).to_f64()
+    let rb = edge(cx, cy, ax, ay, px, py).to_f64()
+    let rc = edge(ax, ay, bx, by, px, py).to_f64()
+    let (dax, dbx, dcx) = ((by - cy).to_f64() * 16.0, (cy - ay).to_f64() * 16.0, (ay - by).to_f64() * 16.0)
+    let (day, dby, dcy) = ((cx - bx).to_f64() * 16.0, (ax - cx).to_f64() * 16.0, (bx - ax).to_f64() * 16.0)
     let inv = 1.0 / area.to_f64()
 
     let persp = !p.through && !(a.w == b.w && b.w == c.w && a.q == b.q && b.q == c.q)
@@ -665,44 +814,54 @@ pub fn triangle(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b0: Vert, c0: Ve
         lod(p, (ta.to_f64() * 256.0 * inv).sqrt().to_f32())
     } else { (0u64, false) }
 
+    let q = Lanes { z: eight(0), c: eight(flat), s: eight(0), fog: eight(255), u: eightf(0.0), v: eightf(0.0) }
     let drawn = 0u64
     let y = y0
     while y <= y1 {
-        let (ea, eb, ec) = (ra, rb, rc)
         let x = x0
+        let seen = false
         while x <= x1 {
-            if (ea + ba) | (eb + bb) | (ec + bc) >= 0 {
-                drawn += 1
-                let wa = (ea.to_f64() * inv).to_f32()
-                let wb = (eb.to_f64() * inv).to_f32()
-                let wc = 1.0 - wa - wb
-                let z = c.z + (a.z - c.z) * wa + (b.z - c.z) * wb
-                if p.clamp { z = std.num.clamp(z, 0.0, 65535.0) }
-                if p.through || (z >= p.z_min && z <= p.z_max) {
-                    let col = if same { flat } else {
-                        let v: [f32; 4] = [0.0; 4]
-                        for i in 0u64..4 { v[i] = a.c[i] * wa + b.c[i] * wb + c.c[i] * wc + 0.001 }
-                        pack(v)
-                    }
-                    let sp = if !spec { 0 } else {
-                        let v: [f32; 4] = [0.0; 4]
-                        for i in 0u64..3 { v[i] = a.s[i] * wa + b.s[i] * wb + c.s[i] * wc }
-                        pack(v)
-                    }
-                    let uv: (f32, f32) = if !p.tex { (0.0, 0.0) } else {
-                        let u = ua * wa + ub * wb + uc * wc
-                        let v = va * wa + vb * wb + vc * wc
-                        let d = if persp { 1.0 / (qa * wa + qb * wb + qc * wc) } else { q1 }
-                        (u * d, v * d)
-                    }
-                    let fog = if p.fog { ((a.fog * wa + b.fog * wb + c.fog * wc) * 255.0).to_u32() } else { 255 }
-                    pixel(mut m, clut, p, x, y, depth(z), col, sp, fog, uv, level, linear)
+            let k = (x - x0).to_f64()
+            let (ea, eb, ec) = (ra + dax * k, rb + dbx * k, rc + dcx * k)
+            let on = inside(ea, dax, ba) & inside(eb, dbx, bb) & inside(ec, dcx, bc) & first(x1 - x + 1)
+            let n = std.simd.boolx8.bitmask(on).popcount()
+            if n == 0 {
+                // Once past the triangle, the row is done.
+                if seen { break }
+                x += 8
+                continue
+            }
+            seen = true
+            drawn += n.to_u64()
+            let wa = weight(ea, dax, inv)
+            let wb = weight(eb, dbx, inv)
+            let wc = eightf(1.0) - wa - wb
+            let z = eightf(c.z) + eightf(a.z - c.z) * wa + eightf(b.z - c.z) * wb
+            if p.clamp { z = std.simd.f32x8.clamp(z, 0.0, 65535.0) }
+            if !p.through { on = on & (z >= eightf(p.z_min)) & (z <= eightf(p.z_max)) }
+            q.z = between(z, 65535.0)
+            if !same {
+                q.c = eight(0)
+                for i in 0u32..4 {
+                    let j = i.to_u64()
+                    q.c = q.c | (between(blend3(a.c[j], b.c[j], c.c[j], wa, wb, wc) + eightf(0.001), 255.0) << (i * 8))
                 }
             }
-            ea += dax
-            eb += dbx
-            ec += dcx
-            x += 1
+            if spec {
+                q.s = eight(0)
+                for i in 0u32..3 {
+                    let j = i.to_u64()
+                    q.s = q.s | (between(blend3(a.s[j], b.s[j], c.s[j], wa, wb, wc), 255.0) << (i * 8))
+                }
+            }
+            if p.tex {
+                let d = if persp { eightf(1.0) / blend3(qa, qb, qc, wa, wb, wc) } else { eightf(q1) }
+                q.u = blend3(ua, ub, uc, wa, wb, wc) * d
+                q.v = blend3(va, vb, vc, wa, wb, wc) * d
+            }
+            if p.fog { q.fog = between(blend3(a.fog, b.fog, c.fog, wa, wb, wc) * eightf(255.0), 255.0) }
+            pixels(mut m, pal, p, x, y, on, q, spec, level, linear)
+            x += 8
         }
         ra += day
         rb += dby
@@ -710,6 +869,27 @@ pub fn triangle(mut m: Mem, clut: [u8; 1024], p: Pipe, a: Vert, b0: Vert, c0: Ve
         y += 1
     }
     drawn
+}
+
+/// Which of the eight pixels from `e` on lie inside an edge.
+@inline
+priv fn inside(e: f64, step: f64, bias: f64) -> simd<bool, 8> {
+    let o: [bool; 8] = [false; 8]
+    for i in 0u64..8 { o[i] = e + step * i.to_f64() >= bias }
+    std.simd.boolx8.from_array(o)
+}
+
+/// How much a corner counts in the eight pixels from `e` on.
+@inline
+priv fn weight(e: f64, step: f64, inv: f64) -> simd<f32, 8> {
+    let o: [f32; 8] = [0.0; 8]
+    for i in 0u64..8 { o[i] = ((e + step * i.to_f64()) * inv).to_f32() }
+    std.simd.f32x8.from_array(o)
+}
+
+@inline
+priv fn blend3(a: f32, b: f32, c: f32, wa: simd<f32, 8>, wb: simd<f32, 8>, wc: simd<f32, 8>) -> simd<f32, 8> {
+    eightf(a) * wa + eightf(b) * wb + eightf(c) * wc
 }
 
 /// The picture on screen as 480 x 272 pixels of red, green, blue and 255, or blue first.

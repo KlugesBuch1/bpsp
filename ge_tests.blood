@@ -35,6 +35,26 @@ test "a sprite covers its pixels once, and the scissor cuts it" {
     assert drawn(mut f, 6, [(0, 10, 20), (0xff00ff00, 30, 25)]) == 25
 }
 
+test "drawing eight pixels at a time leaves their neighbours alone" {
+    for w in 1u32..19 {
+        let e = canvas()
+        e.ge.reg[0xd2] = w % 4
+        // A line of depth and color that must survive around the sprite.
+        for k in 0u32..512 { e.mem.w16(0x04000000 + 20 * 1024 + k * 2, 0x1234) }
+        let at = 0x04000000 + 20 * (if w % 4 == 3 { 2048u32 } else { 1024 })
+        let size = if w % 4 == 3 { 4u32 } else { 2 }
+        let before = e.mem.bytes(at, 480 * size).to_vec()
+        let _ = drawn(mut e, 6, [(0, 13, 20), (0xffffffff, 13 + w, 21)])
+        let after = e.mem.bytes(at, 480 * size)
+        for i in 0..before.len() {
+            let x = i / size.to_u64()
+            assert x >= 13 && x < 13 + w.to_u64() || before[i] == after[i]
+        }
+        // The alpha is the stencil and stays.
+        assert e.mem.r16(at + 13 * size) & 0xfff == 0xfff && e.mem.r16(at + (12 + w) * size) & 0xfff == 0xfff
+    }
+}
+
 test "two triangles that share an edge fill a square without a gap or an overlap" {
     let e = canvas()
     // Adding blend: a pixel drawn twice would show.

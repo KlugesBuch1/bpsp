@@ -40,6 +40,9 @@ pub struct Ge {
     pub proj: [f32; 16]
     pub texm: [f32; 12]
     pub clut: [u8; 1024]
+    /// `clut` as 8888 colors of format `pal_fmt`; 4 when it has changed since.
+    pub pal: [u32; 512]
+    pub pal_fmt: u32
     pub vaddr: u32
     pub iaddr: u32
     pub offset: u32
@@ -60,7 +63,7 @@ pub struct Ge {
 
 pub fn Ge.new() -> Ge {
     Ge {
-        reg: [0; 256], bones: [0.0; 96], world: [0.0; 12], view: [0.0; 12], proj: [0.0; 16], texm: [0.0; 12], clut: [0; 1024],
+        reg: [0; 256], bones: [0.0; 96], world: [0.0; 12], view: [0.0; 12], proj: [0.0; 16], texm: [0.0; 12], clut: [0; 1024], pal: [0; 512], pal_fmt: 4,
         vaddr: 0, iaddr: 0, offset: 0, lists: [], callbacks: [GeCallback {}; 16], translation: 0x400, next_id: 0,
         busy: false, visible: true, free_at: 0, cost: 0, last_prim: 0, carry: [],
     }
@@ -264,6 +267,7 @@ priv fn Emu.ge_list(mut e: Emu, mut l: GeList) {
                 let src = (e.ge.reg[0xb0] & 0xfffff0) | ((e.ge.reg[0xb1] << 8) & 0x0f000000)
                 let n = std.num.min((arg & 0x3f) * 32, 1024)
                 let _ = std.slice.copy_bytes(mut e.ge.clut, e.mem.bytes(src, n))
+                e.ge.pal_fmt = 4
             }
             0xea => {
                 e.ge.reg[0xea] = arg
@@ -767,14 +771,27 @@ priv fn beyond(vs: [Vert]) -> bool {
 }
 
 /// Assembles primitives: 0 points, 1 lines, 2 line strip, 3 triangles, 4 strip, 5 fan, 6 sprites.
+/// What the registers say about drawing, with the palette at hand.
+priv fn Ge.pipe(mut g: Ge, through: bool) -> Pipe {
+    let fmt = g.reg[0xc5] & 3
+    if g.reg[0xc3] & 12 == 4 && g.pal_fmt != fmt {
+        for i in 0u64..512 {
+            g.pal[i] = if fmt != 3 { expand(std.bytes.load_u16_le(g.clut, i * 2).to_u32(), fmt) }
+                else if i < 256 { std.bytes.load_u32_le(g.clut, i * 4) } else { 0 }
+        }
+        g.pal_fmt = fmt
+    }
+    Pipe.new(g, through)
+}
+
 @overflow(wrap)
 priv fn Emu.draw(mut e: Emu, l: Layout, kind: u32, vs: Vec<Vert>) {
     let n = vs.len()
-    let p = Pipe.new(e.ge, l.through)
+    let p = e.ge.pipe(l.through)
     match kind {
         0 => for i in 0..n {
             let v = vs[i]
-            if v.w > 0.0 && (l.through || !beyond([v])) && e.to_screen(l, mut v) { point(mut e.mem, e.ge.clut, p, v) }
+            if v.w > 0.0 && (l.through || !beyond([v])) && e.to_screen(l, mut v) { point(mut e.mem, e.ge.pal, p, v) }
         }
         1 | 2 => {
             let i = 0u64
@@ -800,7 +817,7 @@ priv fn Emu.draw(mut e: Emu, l: Layout, kind: u32, vs: Vec<Vert>) {
             while i + 1 < n {
                 let a = vs[i]
                 let b = vs[i + 1]
-                if a.w > 0.0 && b.w > 0.0 && (l.through || !beyond([a, b])) && e.to_screen(l, mut a) && e.to_screen(l, mut b) { e.ge.cost += sprite(mut e.mem, e.ge.clut, p, a, b) * p.cost }
+                if a.w > 0.0 && b.w > 0.0 && (l.through || !beyond([a, b])) && e.to_screen(l, mut a) && e.to_screen(l, mut b) { e.ge.cost += sprite(mut e.mem, e.ge.pal, p, a, b) * p.cost }
                 i += 2
             }
         }
@@ -818,7 +835,7 @@ priv fn Emu.line(mut e: Emu, l: Layout, p: Pipe, a: Vert, b: Vert) {
         if da < 0.0 { a = mix(a, b, da / (da - db)) } else if db < 0.0 { b = mix(a, b, da / (da - db)) }
         if a.w <= 0.0 || b.w <= 0.0 { return }
     }
-    if e.to_screen(l, mut a) && e.to_screen(l, mut b) { line(mut e.mem, e.ge.clut, p, a, b) }
+    if e.to_screen(l, mut a) && e.to_screen(l, mut b) { line(mut e.mem, e.ge.pal, p, a, b) }
 }
 
 /// Clips against the near plane, then culls and draws.
@@ -866,7 +883,7 @@ priv fn Emu.flat(mut e: Emu, l: Layout, p: Pipe, a: Vert, b: Vert, c: Vert, last
         b.s = last.s
         c.s = last.s
     }
-    e.ge.cost += triangle(mut e.mem, e.ge.clut, p, a, b, c) * p.cost
+    e.ge.cost += triangle(mut e.mem, e.ge.pal, p, a, b, c) * p.cost
 }
 
 /// BBOX: remembers whether the box's corners are all outside one side of the view.
@@ -942,7 +959,7 @@ priv fn Emu.ge_patch(mut e: Emu, arg: u32, spline: bool) {
     let pu = if spline { nu - 3 } else { (nu - 1) / 3 }
     let pv = if spline { nv - 3 } else { (nv - 1) / 3 }
     let has_tc = l.t & 3 != 0
-    let p = Pipe.new(e.ge, l.through)
+    let p = e.ge.pipe(l.through)
     let flip = e.ge.reg[0x38] & 1 == 1
     for sv in 0..pv {
         for su in 0..pu {
