@@ -16,7 +16,7 @@ SUITE = HERE / "pspautotests"
 COMMIT = "59f23c0475926067c3605a05d9e58ec7d13904f8"
 FOLDERS = "cpu threads gpu display ctrl intr io rtc string sysmem misc malloc loader dmac hle".split()
 # Counted on their own, so that the first score stays comparable.
-MORE = "utility umd power modules".split()
+MORE = "utility umd power modules audio".split()
 BESIDE = "modules font jpeg video audio".split()
 DISC = SUITE / "tests/umd/raw_access/raw_access.iso"
 EXE = next((p for p in (HERE.parent / "bpsp.exe", HERE.parent / "bpsp") if p.is_file()), None)
