@@ -568,7 +568,7 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         0x57c8945b => e.ge_get_matrix(a0, a1) // sceGeGetMtx
         0x438a385a => e.ge_save(a0) // sceGeSaveContext
         0x0bf608fb => e.ge_restore(a0) // sceGeRestoreContext
-        0xb448ec0d => e.ge_break(a0) // sceGeBreak
+        0xb448ec0d => e.ge_break(a0, a1) // sceGeBreak
         0x4c06e472 => e.ge_continue() // sceGeContinue
 
         // Buttons.

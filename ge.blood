@@ -2,26 +2,6 @@
 /// lighting. `raster.blood` draws what comes out.
 namespace bpsp
 
-@derive(Copy, Eq)
-pub enum ListState { Queued, Stalled, Paused, Done }
-
-@derive(Copy)
-pub struct GeList {
-    pub id: u32
-    pub pc: u32
-    pub stall: u32
-    pub cb: u32
-    pub state: ListState
-    /// Return address and OFFSET register of each CALL.
-    pub stack: [(u32, u32); 8]
-    pub depth: u32
-    /// The argument of the last SIGNAL or FINISH, for the END after it.
-    pub last: u32
-    pub signal: u32
-    /// When the hardware would be done with it.
-    pub done_at: u64
-}
-
 @derive(Copy)
 pub struct GeCallback {
     pub on: bool = false
@@ -49,12 +29,16 @@ pub struct Ge {
     pub lists: Vec<GeList>
     pub callbacks: [GeCallback; 16]
     pub translation: u32
-    pub next_id: u32
-    pub busy: bool
     /// Result of the last BBOX: something may be visible.
     pub visible: bool
-    /// When the hardware would be done with everything so far, and cycles spent on the current list.
+    /// When the hardware would be done with everything so far, and cycles spent on the current part.
     pub free_at: u64
+    /// What ends the part of the first list that is being drawn, at `free_at`.
+    pub ending: Option<Ending>
+    /// A list is over and the program is being told. Where its registers from before are, 0 for nowhere.
+    pub over: Option<u32>
+    /// The numbers that lists can get, the one that was free the longest first.
+    pub spare: Vec<u32>
     pub cost: u64
     /// The last primitive type but 7, which means the same again.
     pub last_prim: u32
@@ -64,8 +48,8 @@ pub struct Ge {
 pub fn Ge.new() -> Ge {
     Ge {
         reg: [0; 256], bones: [0.0; 96], world: [0.0; 12], view: [0.0; 12], proj: [0.0; 16], texm: [0.0; 12], clut: [0; 1024], pal: [0; 512], pal_fmt: 4,
-        vaddr: 0, iaddr: 0, offset: 0, lists: [], callbacks: [GeCallback {}; 16], translation: 0x400, next_id: 0,
-        busy: false, visible: true, free_at: 0, cost: 0, last_prim: 0, carry: [],
+        vaddr: 0, iaddr: 0, offset: 0, lists: [], callbacks: [GeCallback {}; 16], translation: 0x400, ending: .None, over: .None, spare: all_ids(),
+        visible: true, free_at: 0, cost: 0, last_prim: 0, carry: [],
     }
 }
 
@@ -76,147 +60,17 @@ priv fn Ge.f(g: Ge, r: u64) -> f32 { std.f32.from_bits(g.reg[r] << 8) }
 @inline
 pub fn Ge.on(g: Ge, r: u64) -> bool { g.reg[r] & 1 != 0 }
 
-// Lists.
-
-priv fn Ge.list(g: Ge, id: u32) -> Option<u64> {
-    for i in 0..g.lists.len() { if g.lists[i].id == id { return .Some(i) } }
-    .None
-}
-
 @overflow(wrap)
-pub fn Emu.ge_enqueue(mut e: Emu, addr: u32, stall: u32, cb: u32, args: u32, head: bool) -> u32 {
-    if !e.mem.ok(addr) || addr & 3 != 0 { return 0x80000103 }
-    // Finished lists are kept so that a program can still ask about them.
-    while e.ge.lists.len() > 63 {
-        let .Some(i) = e.ge.lists.find_index({ l => l.state == .Done }) else { return 0x80000022 }
-        let _ = try e.ge.lists.remove(i)
-    }
-    e.ge.next_id += 1
-    let id = 0x35000000 | (e.ge.next_id & 0xffffff)
-    let l = GeList {
-        id, pc: addr & 0x0fffffff, stall: stall & 0x0fffffff, cb, state: .Queued, stack: [(0, 0); 8], depth: 0, last: 0, signal: 0, done_at: 0,
-    }
-    if args != 0 && e.mem.r32(args) >= 8 && e.mem.r32(args + 4) != 0 { e.ge_restore(e.mem.r32(args + 4)) }
-    if head { let _ = try e.ge.lists.insert(0, l) } else { e.ge.lists.push(l) }
-    e.ge_run()
-    id
-}
-
-pub fn Emu.ge_dequeue(mut e: Emu, id: u32) -> u32 {
-    let .Some(i) = e.ge.list(id) else { return 0x80000100 }
-    if e.ge.lists[i].state == .Done { return 0x80000100 }
-    let _ = try e.ge.lists.remove(i)
-    0
-}
-
-pub fn Emu.ge_stall(mut e: Emu, id: u32, stall: u32) -> u32 {
-    let .Some(i) = e.ge.list(id) else { return 0x80000100 }
-    if e.ge.lists[i].state == .Done { return 0x80000020 }
-    e.ge.lists[i].stall = stall & 0x0fffffff
-    e.ge_run()
-    0
-}
-
-priv fn sync_code(l: GeList, now: u64) -> u32 {
-    match l.state {
-        .Done => if now < l.done_at { 2 } else { 0 }
-        .Queued => 1
-        .Stalled => 3
-        .Paused => 4
-    }
-}
-
-pub fn Emu.ge_list_sync(mut e: Emu, id: u32, mode: u32) -> u32 {
-    let .Some(i) = e.ge.list(id) else { return 0x80000100 }
-    if mode > 1 { return 0x80000107 }
-    if mode == 1 { sync_code(e.ge.lists[i], e.now) } else { e.ge_wait(e.ge.lists[i].done_at) }
-}
-
-pub fn Emu.ge_draw_sync(mut e: Emu, mode: u32) -> u32 {
-    if mode > 1 { return 0x80000107 }
-    if mode == 1 {
-        for l in e.ge.lists {
-            let s = sync_code(l, e.now)
-            if s != 0 { return s }
-        }
-        return 0
-    }
-    let r = e.ge_wait(e.ge.free_at)
-    e.ge.lists.retain { l => l.state != .Done }
-    r
-}
-
-/// Blocks until the drawing that ends at `at` is done.
-priv fn Emu.ge_wait(mut e: Emu, at: u64) -> u32 {
-    if at <= e.now { 0 } else { e.wait_on(Wait { on: .Audio, until: at }) }
-}
-
-pub fn Emu.ge_break(mut e: Emu, mode: u32) -> u32 {
-    if mode > 1 { return 0x80000107 }
-    if mode == 1 {
-        e.ge.lists.clear()
-        return 0
-    }
-    for i in 0..e.ge.lists.len() {
-        if e.ge.lists[i].state != .Done {
-            e.ge.lists[i].state = .Paused
-            return e.ge.lists[i].id
-        }
-    }
-    0x80000020
-}
-
-pub fn Emu.ge_continue(mut e: Emu) -> u32 {
-    for i in 0..e.ge.lists.len() { if e.ge.lists[i].state == .Paused { e.ge.lists[i].state = .Queued } }
-    e.ge_run()
-    0
-}
-
-/// Runs queued lists in order until one stalls, pauses or none are left.
-pub fn Emu.ge_run(mut e: Emu) {
-    if e.ge.busy { return }
-    e.ge.busy = true
-    let i = 0u64
-    while i < e.ge.lists.len() {
-        if e.ge.lists[i].state == .Done { i += 1; continue }
-        if e.ge.lists[i].state == .Paused { break }
-        let l = e.ge.lists[i]
-        l.state = .Queued
-        let start = std.num.max(e.now, e.ge.free_at)
-        e.ge.cost = 2000
-        e.ge.free_at = start
-        e.ge_list(mut l)
-        e.ge.free_at = start + e.ge.cost
-        l.done_at = e.ge.free_at
-        e.ge.lists[i] = l
-        if l.state != .Done { break }
-        i += 1
-    }
-    e.ge.busy = false
-}
-
-@overflow(wrap)
-priv fn Emu.ge_callback(mut e: Emu, l: GeList, finish: bool) {
-    if l.cb >= 16 { return }
-    let c = e.ge.callbacks[l.cb.to_u64()]
-    if !c.on { return }
-    let gp = e.main_gp()
-    e.interrupt(Interrupt {
-        entry: if finish { c.finish } else { c.signal }, a0: l.last & 0xffff, a1: if finish { c.finish_arg } else { c.signal_arg },
-        a2: if e.sdk_version <= 0x02000010 { 0 } else { l.pc }, gp, uid: 0, at: e.ge.free_at + e.ge.cost,
-    })
-}
-
-@overflow(wrap)
-priv fn Emu.ge_list(mut e: Emu, mut l: GeList) {
+pub fn Emu.ge_list(mut e: Emu, mut l: GeList) -> Option<Ending> {
     // A list that never ends must not hang the emulator.
     let left = 20000000u32
+    let drawn = false
     while left > 0 {
         left -= 1
         e.ge.cost += 2
         if l.stall != 0 && l.pc == l.stall {
             l.state = .Stalled
-            return
+            return .None
         }
         let w = e.mem.r32(l.pc)
         let cmd = w >> 24
@@ -227,7 +81,12 @@ priv fn Emu.ge_list(mut e: Emu, mut l: GeList) {
             0x00 => {}
             0x01 => e.ge.vaddr = (e.ge.offset + (base | arg)) & 0x0fffffff
             0x02 => e.ge.iaddr = (e.ge.offset + (base | arg)) & 0x0fffffff
-            0x04 => e.ge_prim(arg)
+            0x04 => {
+                // The first drawing of a part has to get going.
+                if !drawn { e.ge.cost += 3000 }
+                drawn = true
+                e.ge_prim(arg)
+            }
             0x05 | 0x06 => e.ge_patch(arg, cmd == 0x06)
             0x07 => e.ge_bbox(arg)
             0x08 => l.pc = (e.ge.offset + (base | (arg & 0xfffffc))) & 0x0fffffff
@@ -243,13 +102,13 @@ priv fn Emu.ge_list(mut e: Emu, mut l: GeList) {
                 l.pc = pc
                 e.ge.offset = off
             }
-            0x0c => if e.ge_end(mut l, arg) { return }
+            0x0c => if e.ge_end(mut l, arg) is .Some(x) { return .Some(x) }
             0x0e => {
                 l.signal = 1
                 l.last = arg
             }
             0x0f => {
-                e.ge.cost += 10000
+                e.ge.cost += 300
                 l.signal = 2
                 l.last = arg
             }
@@ -277,42 +136,38 @@ priv fn Emu.ge_list(mut e: Emu, mut l: GeList) {
         }
     }
     e.warn("A display list did not end")
-    l.state = .Done
+    .Some(.Finish { told: false })
 }
 
-/// END after a SIGNAL or FINISH. True if the list stops here for now.
+/// END after a SIGNAL or FINISH: why the list stops here for now, if it does.
 @overflow(wrap)
-priv fn Emu.ge_end(mut e: Emu, mut l: GeList, arg: u32) -> bool {
+priv fn Emu.ge_end(mut e: Emu, mut l: GeList, arg: u32) -> Option<Ending> {
     let signal = l.signal
     l.signal = 0
     if signal != 1 {
-        l.state = .Done
-        if signal == 2 { e.ge_callback(l, true) }
-        return true
+        // After a signal to wait, this FINISH is only where it takes place.
+        let held = l.held
+        l.held = 0
+        if signal != 2 || held == 0 { return .Some(.Finish { told: signal == 2 }) }
+        if held == 8 { return .None }
+        l.last = l.held_arg
+        return .Some(.Signal { kind: 3 })
     }
     let target = ((l.last & 0xffff) << 16) | (arg & 0xffff)
-    match (l.last >> 16) & 0xff {
-        1 | 2 => {
-            e.ge_callback(l, false)
-            false
+    // Absolute, relative to the signal or relative to the origin.
+    let kind = (l.last >> 16) & 0xff
+    let to = (if kind == 0x13 || kind == 0x14 { l.pc - 8 + target } else if kind == 0x15 || kind == 0x16 { e.ge.offset + target } else { target }) & 0x0ffffffc
+    match kind {
+        3 | 8 => {
+            l.held = (l.last >> 16) & 0xff
+            l.held_arg = l.last
         }
-        3 => {
-            e.ge_callback(l, false)
-            // The handler may call sceGeContinue; nothing else resumes the list.
-            l.state = .Paused
-            true
-        }
-        0x10 | 0x13 => {
-            l.pc = (if (l.last >> 16) & 0xff == 0x13 { l.pc - 8 + target } else { target }) & 0x0ffffffc
-            false
-        }
-        0x11 | 0x14 => {
-            if l.depth < 8 {
-                l.stack[l.depth.to_u64()] = (l.pc, e.ge.offset)
-                l.depth += 1
-                l.pc = (if (l.last >> 16) & 0xff == 0x14 { l.pc - 8 + target } else { target }) & 0x0ffffffc
-            }
-            false
+        1 | 2 => return .Some(.Signal { kind: (l.last >> 16) & 0xff })
+        0x10 | 0x13 | 0x15 => l.pc = to
+        0x11 | 0x14 | 0x16 => if l.depth < 8 {
+            l.stack[l.depth.to_u64()] = (l.pc, e.ge.offset)
+            l.depth += 1
+            l.pc = to
         }
         0x12 => {
             if l.depth > 0 {
@@ -321,10 +176,10 @@ priv fn Emu.ge_end(mut e: Emu, mut l: GeList, arg: u32) -> bool {
                 l.pc = pc
                 e.ge.offset = off
             }
-            false
         }
-        _ => false
+        _ => {}
     }
+    .None
 }
 
 priv enum Matrix { Bones, World, View, Proj, Texture }
@@ -363,37 +218,44 @@ pub fn Emu.ge_get_matrix(mut e: Emu, which: u32, at: u32) -> u32 {
     0
 }
 
-/// The context is opaque to programs: registers, then addresses, then matrices.
+/// The words of a saved context. A PSP's order is its own business, except that games find the register
+/// for lighting at 26. It leaves the last quarter of the 512 words alone.
 @overflow(wrap)
-pub fn Emu.ge_save(mut e: Emu, at: u32) -> u32 {
-    for i in 0u32..256 { e.mem.w32(at + i * 4, e.ge.reg[i.to_u64()]) }
-    let p = at + 1024
-    e.mem.w32(p, e.ge.vaddr)
-    e.mem.w32(p + 4, e.ge.iaddr)
-    e.mem.w32(p + 8, e.ge.offset)
-    p += 12
-    for v in e.ge.world { e.mem.w32(p, v.to_bits()); p += 4 }
-    for v in e.ge.view { e.mem.w32(p, v.to_bits()); p += 4 }
-    for v in e.ge.proj { e.mem.w32(p, v.to_bits()); p += 4 }
-    for v in e.ge.texm { e.mem.w32(p, v.to_bits()); p += 4 }
-    for v in e.ge.bones { e.mem.w32(p, v.to_bits()); p += 4 }
-    0
+fn Emu.context(e: Emu) -> [u32; 375] {
+    let w: [u32; 375] = [0; 375]
+    w[0] = e.ge.vaddr
+    w[1] = e.ge.iaddr
+    w[2] = e.ge.offset
+    for i in 0u64..16 { w[3 + i] = e.ge.proj[i].to_bits() }
+    for r in 0x10u64..0xf0 { w[3 + r] = (r.to_u32() << 24) | e.ge.reg[r] }
+    for i in 0u64..12 {
+        w[243 + i] = e.ge.world[i].to_bits()
+        w[255 + i] = e.ge.view[i].to_bits()
+        w[267 + i] = e.ge.texm[i].to_bits()
+    }
+    for i in 0u64..96 { w[279 + i] = e.ge.bones[i].to_bits() }
+    w
 }
 
 @overflow(wrap)
-pub fn Emu.ge_restore(mut e: Emu, at: u32) -> u32 {
-    for i in 0u32..256 { e.ge.reg[i.to_u64()] = e.mem.r32(at + i * 4) & 0xffffff }
-    let p = at + 1024
-    e.ge.vaddr = e.mem.r32(p)
-    e.ge.iaddr = e.mem.r32(p + 4)
-    e.ge.offset = e.mem.r32(p + 8)
-    p += 12
-    for i in 0u32..12 { e.ge.world[i.to_u64()] = e.mem.rf(p + i * 4) }
-    for i in 0u32..12 { e.ge.view[i.to_u64()] = e.mem.rf(p + 48 + i * 4) }
-    for i in 0u32..16 { e.ge.proj[i.to_u64()] = e.mem.rf(p + 96 + i * 4) }
-    for i in 0u32..12 { e.ge.texm[i.to_u64()] = e.mem.rf(p + 160 + i * 4) }
-    for i in 0u32..96 { e.ge.bones[i.to_u64()] = e.mem.rf(p + 208 + i * 4) }
-    0
+pub fn Emu.ge_store(mut e: Emu, at: u32) {
+    let w = e.context()
+    for i in 0u32..375 { e.mem.w32(at + i * 4, w[i.to_u64()]) }
+}
+
+@overflow(wrap)
+pub fn Emu.ge_recall(mut e: Emu, at: u32) {
+    e.ge.vaddr = e.mem.r32(at)
+    e.ge.iaddr = e.mem.r32(at + 4)
+    e.ge.offset = e.mem.r32(at + 8)
+    for i in 0u32..16 { e.ge.proj[i.to_u64()] = e.mem.rf(at + 12 + i * 4) }
+    for r in 0x10u32..0xf0 { e.ge.reg[r.to_u64()] = e.mem.r32(at + 12 + r * 4) & 0xffffff }
+    for i in 0u32..12 {
+        e.ge.world[i.to_u64()] = e.mem.rf(at + (243 + i) * 4)
+        e.ge.view[i.to_u64()] = e.mem.rf(at + (255 + i) * 4)
+        e.ge.texm[i.to_u64()] = e.mem.rf(at + (267 + i) * 4)
+    }
+    for i in 0u32..96 { e.ge.bones[i.to_u64()] = e.mem.rf(at + (279 + i) * 4) }
 }
 
 /// Copies a rectangle of 16-bit or 32-bit pixels.
@@ -891,7 +753,8 @@ priv fn Emu.flat(mut e: Emu, l: Layout, p: Pipe, a: Vert, b: Vert, c: Vert, last
 priv fn Emu.ge_bbox(mut e: Emu, arg: u32) {
     let l = layout(e.ge.reg[0x12])
     let n = arg & 0xffff
-    e.ge.visible = true
+    // Nothing at all is not visible.
+    e.ge.visible = n != 0
     if n == 0 || l.through { return }
     let outside = 63u32
     for i in 0..n {

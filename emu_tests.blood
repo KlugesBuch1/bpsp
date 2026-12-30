@@ -132,6 +132,30 @@ test "sub-interrupts: one handler can turn off the next, and enabling works befo
     assert e.sub_release(30, 2) == 0x80020068
 }
 
+test "display lists: a stalled one goes on when told, and one with a signal waits for its handler" {
+    let e = Emu.new()
+    let list = 0x08900000u32
+    // Ambient color 1, a signal that holds the list up, ambient color 2, the end.
+    let w: [u32; 6] = [0x5c000001, 0x0e010064, 0x0c000000, 0x5c000002, 0x0f000000, 0x0c000000]
+    for i in 0u32..6 { e.mem.w32(list + i * 4, w[i.to_u64()]) }
+    e.ge.callbacks[0] = GeCallback { on: true, signal: 0x08a00000, finish: 0x08a00000 }
+    let id = e.ge_enqueue(list, list, 0, 0, false)
+    assert e.ge_list_sync(id, 1) == 3
+    assert e.ge.reg[0x5c] == 0
+    assert e.ge_stall(id, 0) == 0
+    assert e.ge_list_sync(id, 1) == 2
+    assert e.ge.reg[0x5c] == 1
+    e.now = e.ge_due()
+    e.ge_events()
+    assert e.ge_list_sync(id, 1) == 4
+    assert e.pending.len() == 1 && e.pending[0].a0 == 0x64
+    e.ge_handled(e.pending[0].uid)
+    e.now = e.ge_due()
+    e.ge_events()
+    assert e.ge.reg[0x5c] == 2
+    assert e.ge_list_sync(id, 1) == 0
+}
+
 test "display: only the address changes at once, the format waits for the vertical blank" {
     let e = Emu.new()
     assert e.frame_set(0x04000000, 512, 3, 1) == 0

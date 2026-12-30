@@ -1,0 +1,282 @@
+/// `sceGe*`: the queue of display lists. `ge.blood` draws a part of a list at once; what the program can see of it
+/// happens when the hardware would be done.
+namespace bpsp
+
+@derive(Copy, Eq)
+pub enum ListState { Queued, Running, Stalled, Paused, Done }
+
+/// Why the graphics engine stops: the list is over, or it wants the program to know something.
+@derive(Copy)
+pub enum Ending {
+    Finish { told: bool }
+    Signal { kind: u32 }
+}
+
+@derive(Copy)
+pub struct GeList {
+    pub id: u32
+    /// Where it began, or went on after a break.
+    pub start: u32
+    pub pc: u32
+    pub stall: u32
+    pub cb: u32
+    pub state: ListState
+    /// Return address and OFFSET register of each CALL.
+    pub stack: [(u32, u32); 8]
+    pub depth: u32
+    /// The argument of the last SIGNAL or FINISH, for the END after it.
+    pub last: u32
+    pub signal: u32
+    /// Where the registers from before the list are kept until it is over, 0 for nowhere.
+    pub context: u32
+    pub stacks: u32
+    pub begun: bool = false
+    /// The kind of a signal that takes effect at the next FINISH, and its argument.
+    pub held: u32 = 0
+    pub held_arg: u32 = 0
+}
+
+const E_ALREADY: u32 = 0x80000020
+const E_IN_USE: u32 = 0x80000021
+const E_NO_LIST: u32 = 0x80000100
+/// What threads wait for in `sceGeDrawSync`. Those in `sceGeListSync` wait for the list's number.
+const ALL_LISTS: u32 = 0x70000000
+/// Stands for the alarm in the interrupt of a signal that holds the list up.
+const GE_SIGNAL: u32 = 0x71000000
+/// The last firmware before the rules for lists got stricter.
+const LAX: u32 = 0x02000010
+
+@overflow(wrap)
+pub fn all_ids() -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in 0u32..64 { v.push(0x35000000 | i) }
+    v
+}
+
+priv fn Emu.ge_find(e: Emu, id: u32) -> Option<u64> { e.ge.lists.find_index({ l => l.id == id }) }
+/// The first list that is not over.
+priv fn Emu.ge_first(e: Emu) -> Option<u64> { e.ge.lists.find_index({ l => l.state != .Done }) }
+
+pub fn Emu.ge_enqueue(mut e: Emu, addr: u32, stall: u32, cb: u32, args: u32, head: bool) -> u32 {
+    if !e.mem.ok(addr) || addr & 3 != 0 { return 0x80000103 }
+    let start = addr & 0x0fffffff
+    let (context, stacks) = if args == 0 { (0u32, 0u32) } else {
+        let size = e.mem.r32(args)
+        if size >= 16 && e.mem.r32(args.wrapping_add(8)) > 255 { return 0x80000104 }
+        (e.mem.r32(args.wrapping_add(4)), if size >= 16 { e.mem.r32(args.wrapping_add(12)) } else { 0 })
+    }
+    if e.sdk_version >= 0x02000000 && e.ge.lists.any({ l => l.state != .Done && (l.start == start || (stacks != 0 && l.begun && l.stacks == stacks)) }) { return E_IN_USE }
+    // Finished lists are kept so that a program can still ask about them.
+    if e.ge.spare.is_empty() {
+        let .Some(i) = e.ge.lists.find_index({ l => l.state == .Done }) else { return 0x80000022 }
+        e.ge_forget(i)
+    }
+    let first = e.ge_first()
+    if head {
+        // Only in front of a list that `sceGeBreak` stopped.
+        if first is .Some(i) {
+            if e.ge.lists[i].state != .Paused { return 0x800001fe }
+            e.ge.lists[i].state = .Queued
+        }
+    }
+    let id = e.ge.spare[0]
+    let _ = try e.ge.spare.remove(0)
+    let l = GeList {
+        id, start, pc: start, stall: stall & 0x0fffffff, cb, state: if head { .Paused } else { .Queued }, stack: [(0, 0); 8], depth: 0, last: 0,
+        signal: 0, context, stacks,
+    }
+    if head { let _ = try e.ge.lists.insert(first ?? e.ge.lists.len(), l) } else { e.ge.lists.push(l) }
+    e.ge_run()
+    // By the time this returns, a list that only tells the program something has done so.
+    e.spend(5)
+    id
+}
+
+/// Forgets list `i` and frees its number.
+priv fn Emu.ge_forget(mut e: Emu, i: u64) {
+    e.ge.spare.push(e.ge.lists[i].id)
+    let _ = try e.ge.lists.remove(i)
+}
+
+pub fn Emu.ge_dequeue(mut e: Emu, id: u32) -> u32 {
+    let .Some(i) = e.ge_find(id) else { return E_NO_LIST }
+    if e.ge.lists[i].begun { return E_IN_USE }
+    e.ge_forget(i)
+    0
+}
+
+pub fn Emu.ge_stall(mut e: Emu, id: u32, stall: u32) -> u32 {
+    let .Some(i) = e.ge_find(id) else { return E_NO_LIST }
+    if e.ge.lists[i].state == .Done { return E_ALREADY }
+    e.ge.lists[i].stall = stall & 0x0fffffff
+    e.ge_run()
+    e.spend(5)
+    0
+}
+
+pub fn Emu.ge_list_sync(mut e: Emu, id: u32, mode: u32) -> u32 {
+    if mode > 1 { return 0x80000107 }
+    if mode == 0 {
+        let no = e.cannot_wait()
+        if no != 0 { return no }
+    }
+    let .Some(i) = e.ge_find(id) else { return E_NO_LIST }
+    let code: u32 = match e.ge.lists[i].state {
+        .Done => 0
+        .Queued => 1
+        .Running => 2
+        .Stalled => if e.ge.lists[i].held == 3 { 4 } else { 3 }
+        .Paused => 4
+    }
+    if mode == 1 || code == 0 { code } else { e.wait_on(Wait { on: .Ge, id }) }
+}
+
+pub fn Emu.ge_draw_sync(mut e: Emu, mode: u32) -> u32 {
+    if mode > 1 { return 0x80000107 }
+    if mode == 0 {
+        let no = e.cannot_wait()
+        if no != 0 { return no }
+    }
+    let .Some(i) = e.ge_first() else {
+        if mode == 0 { e.ge_clean() }
+        return 0
+    }
+    if mode == 1 { return if e.ge.lists[i].state == .Stalled { 3 } else { 2 } }
+    e.wait_on(Wait { on: .Ge, id: ALL_LISTS })
+}
+
+/// Forgets the lists that are over.
+priv fn Emu.ge_clean(mut e: Emu) { while e.ge.lists.find_index({ l => l.state == .Done }) is .Some(i) { e.ge_forget(i) } }
+
+pub fn Emu.ge_break(mut e: Emu, mode: u32, at: u32) -> u32 {
+    if mode > 1 { return 0x80000107 }
+    if at >> 31 == 1 || at.wrapping_add(16) >> 31 == 1 { return 0x80000023 }
+    if mode == 1 {
+        if e.ge_first() is .None { return E_ALREADY }
+        // Whoever waits for a list goes on waiting.
+        e.ge.lists.clear()
+        e.ge.ending = .None
+        e.ge.over = .None
+        e.ge.spare = all_ids()
+        e.pending.retain { p => p.uid != GE_SIGNAL }
+        return 0
+    }
+    let .Some(i) = e.ge_first() else { return E_ALREADY }
+    // It is about to pause by itself.
+    if e.ge.lists[i].held == 3 { return E_IN_USE }
+    if e.ge.lists[i].state == .Paused { return if e.sdk_version > LAX { E_ALREADY } else { E_IN_USE } }
+    e.ge.lists[i].state = .Paused
+    e.ge.lists[i].start = e.ge.lists[i].pc
+    e.ge.lists[i].id
+}
+
+pub fn Emu.ge_continue(mut e: Emu) -> u32 {
+    let .Some(i) = e.ge_first() else { return 0 }
+    if e.ge.lists[i].held == 3 { return E_IN_USE }
+    if e.ge.lists[i].state == .Running || e.ge.lists[i].state == .Stalled { return if e.sdk_version > LAX { E_ALREADY } else { 0xffffffff } }
+    if e.ge.lists[i].state == .Paused {
+        e.ge.lists[i].state = if e.ge.ending is .Some(_) { .Running } else { .Queued }
+        e.ge_run()
+        e.spend(5)
+    }
+    0
+}
+
+/// Draws on from where the first list is, up to where it stops, unless the hardware is still at the last part.
+pub fn Emu.ge_run(mut e: Emu) {
+    if e.ge.ending is .Some(_) || e.ge.over is .Some(_) { return }
+    let .Some(i) = e.ge_first() else { return }
+    let l = e.ge.lists[i]
+    if l.state == .Paused || l.state == .Running { return }
+    if !l.begun {
+        l.begun = true
+        if l.context != 0 { e.ge_store(l.context) }
+    }
+    l.state = .Running
+    let start = std.num.max(e.now, e.ge.free_at)
+    e.ge.cost = 300
+    e.ge.ending = e.ge_list(mut l)
+    e.ge.free_at = start + e.ge.cost
+    e.ge.lists[i] = l
+}
+
+/// When the program hears of the part that is being drawn, if it can.
+pub fn Emu.ge_due(e: Emu) -> u64 {
+    if e.ge.ending is .None || e.in_intr || e.intr_off { return NEVER }
+    if e.ge_first() is .Some(i) { if e.ge.lists[i].state == .Paused { return NEVER } }
+    e.ge.free_at
+}
+
+pub fn Emu.ge_events(mut e: Emu) {
+    if e.ge_due() > e.now { return }
+    let .Some(x) = std.mem.replace(mut e.ge.ending, .None) else { return }
+    let .Some(i) = e.ge_first() else { return }
+    let l = e.ge.lists[i]
+    match x {
+        .Finish { told } => {
+            e.ge.lists[i].state = .Done
+            e.ge.over = .Some(l.context)
+            if !told || !e.ge_callback(l, true, GE_SIGNAL) { e.ge_next() }
+            if e.ge_first() is .None && e.waiters(ALL_LISTS).len() > 0 {
+                for w in e.waiters(ALL_LISTS) { e.wake(w, 0) }
+                e.ge_clean()
+            }
+            for w in e.waiters(l.id) { e.wake(w, 0) }
+        }
+        .Signal { kind } => {
+            // 1 holds the list up until the handler is through, 2 does not, and 3 until `sceGeContinue`.
+            let told = e.ge_callback(l, false, if kind == 1 { GE_SIGNAL } else { 0 })
+            if kind == 3 || (kind == 1 && told && e.sdk_version <= LAX) { e.ge.lists[i].state = .Paused } else if kind == 2 || !told {
+                e.ge.lists[i].state = .Queued
+                e.ge_run()
+            }
+        }
+    }
+}
+
+/// Goes on with the next list after one that is over.
+priv fn Emu.ge_next(mut e: Emu) {
+    if std.mem.replace(mut e.ge.over, .None) is .Some(context) { if context != 0 { e.ge_recall(context) } }
+    e.ge_run()
+}
+
+/// The handler that held the lists up is through.
+pub fn Emu.ge_handled(mut e: Emu, uid: u32) {
+    if uid != GE_SIGNAL { return }
+    if e.ge.over is .Some(_) {
+        e.ge_next()
+        return
+    }
+    if e.ge_first() is .Some(i) { if e.ge.lists[i].state == .Paused || e.ge.lists[i].state == .Running {
+        e.ge.lists[i].state = .Queued
+        e.ge_run()
+    } }
+}
+
+/// Calls the program's handler; false if it has none.
+@overflow(wrap)
+priv fn Emu.ge_callback(mut e: Emu, l: GeList, finish: bool, uid: u32) -> bool {
+    if l.cb >= 16 { return false }
+    let c = e.ge.callbacks[l.cb.to_u64()]
+    let entry = if finish { c.finish } else { c.signal }
+    if !c.on || entry == 0 { return false }
+    let gp = e.main_gp()
+    e.interrupt(Interrupt {
+        entry, a0: l.last & 0xffff, a1: if finish { c.finish_arg } else { c.signal_arg },
+        a2: if e.sdk_version <= LAX { 0 } else { l.pc }, gp, uid,
+    })
+    true
+}
+
+/// `sceGeSaveContext` and `sceGeRestoreContext`, which fail while a list waits for more.
+pub fn Emu.ge_save(mut e: Emu, at: u32) -> u32 {
+    if e.ge.lists.any({ l => l.state == .Stalled }) { return 0xffffffff }
+    e.ge_store(at)
+    0
+}
+
+pub fn Emu.ge_restore(mut e: Emu, at: u32) -> u32 {
+    if e.ge.lists.any({ l => l.state == .Stalled }) { return E_IN_USE }
+    e.ge_recall(at)
+    0
+}

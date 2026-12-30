@@ -36,7 +36,7 @@ pub const E_COUNT: u32 = 0x800201bd
 
 /// What a thread waits for.
 @derive(Copy, Eq)
-pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io, Umd, Tls, Pad, Async, Volatile, Load }
+pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io, Umd, Tls, Pad, Async, Volatile, Load, Ge }
 
 @derive(Copy)
 pub struct Wait {
@@ -690,7 +690,7 @@ priv fn Emu.leave_callback(mut e: Emu) {
             e.wake(i, 0)
         }
         // Its object may have gone meanwhile.
-        if f.wait.id != 0 && !(f.wait.on is .ThreadEnd | .Umd | .Async | .Volatile) && !e.objs.any({ o => o.uid == f.wait.id }) { e.wake(i, E_DELETE) }
+        if f.wait.id != 0 && !(f.wait.on is .ThreadEnd | .Umd | .Async | .Volatile | .Ge) && !e.objs.any({ o => o.uid == f.wait.id }) { e.wake(i, E_DELETE) }
         e.poke(f.wait.id)
     } else {
         // sceKernelCheckCallback runs everything that is pending.
@@ -758,6 +758,8 @@ priv fn Emu.leave_interrupt(mut e: Emu) {
     let v = e.cpu.r[2]
     e.cpu = e.intr_cpu
     e.in_intr = false
+    // What the handler let go on happens while this ends.
+    e.ge_handled(e.intr_uid)
     if e.intr_uid != 0 { e.now += 40 * CLOCK_MHZ }
     if e.obj(e.intr_uid, .Alarm) is .Some(k) {
         if v != 0 {
@@ -863,7 +865,7 @@ pub fn Emu.arm(mut e: Emu, k: u64) {
 
 @overflow(wrap)
 priv fn Emu.next_event(e: Emu) -> u64 {
-    let at = std.num.min(e.next_vblank, e.async_due())
+    let at = std.num.min(std.num.min(e.next_vblank, e.async_due()), e.ge_due())
     for l in e.loads { at = std.num.min(at, l.at) }
     for p in e.pending { at = std.num.min(at, p.at) }
     for t in e.threads { if t.state == .Waiting { at = std.num.min(at, t.wait.until) } }
@@ -879,6 +881,7 @@ priv fn Emu.next_event(e: Emu) -> u64 {
 @overflow(wrap)
 priv fn Emu.events(mut e: Emu) {
     e.async_events()
+    e.ge_events()
     if e.now >= e.next_vblank {
         e.next_vblank += FRAME_US * CLOCK_MHZ
         e.vblanks += 1
