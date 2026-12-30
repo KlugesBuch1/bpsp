@@ -142,3 +142,42 @@ test "display: only the address changes at once, the format waits for the vertic
     assert e.frame_set(0x04088000, 500, 3, 1) == 0x80000104
     assert e.frame_set(0x04088000, 512, 4, 1) == 0x80000108
 }
+
+test "async: the result comes later, once, and calls in between are refused" {
+    provide { std.sys.MemFs } {
+        let e = Emu.new()
+        e.io.put("ms0:/a.txt", b"hello".to_vec())
+        let fd = e.async_open("ms0:/a.txt", 1)
+        assert fd == 3
+        assert e.async_wait(fd, 0x08900000, true, false) == 1
+        e.async_begin()
+        e.now = e.async_due()
+        e.async_events()
+        assert e.async_wait(fd, 0x08900000, true, false) == 0
+        assert e.mem.r64(0x08900000) == 3
+        assert e.async_start(fd, .Read { at: 0x08900010, n: 100 }) == 0
+        assert e.io_busy(fd) == 0x80020329
+        e.async_begin()
+        assert e.async_wait(fd, 0x08900000, true, false) == 1
+        e.now = e.async_due()
+        e.async_events()
+        assert e.async_wait(fd, 0x08900000, true, false) == 0
+        assert e.mem.r64(0x08900000) == 5
+        assert e.mem.cstr(0x08900010, 10) == "hello"
+        assert e.async_wait(fd, 0x08900000, true, false) == 0x8002032a
+    }
+}
+
+test "io: renaming a folder takes its files along and deleting refuses folders and open files" {
+    let io = Io.new()
+    assert io.make_dir("ms0:/x") == 0
+    io.put("ms0:/x/a.txt", b"1".to_vec())
+    assert io.rename("ms0:/x", "ms0:/y") == 0
+    assert io.find("ms0:/y/a.txt") is .Some(_)
+    assert io.remove("ms0:/y") == 0x8001000d
+    assert io.remove_dir("ms0:/y") == 0x8001000d
+    let fd = io.open_file("ms0:/y/a.txt", 1)
+    assert io.remove("ms0:/y/a.txt") == 0x8001000d
+    let _ = io.close(fd)
+    assert io.remove("ms0:/y/a.txt") == 0
+}

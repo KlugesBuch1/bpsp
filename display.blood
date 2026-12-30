@@ -44,7 +44,8 @@ pub fn Emu.lines_adjust(mut e: Emu, n: u32) -> u32 {
 @overflow(wrap)
 pub fn Emu.wait_vblank(mut e: Emu, n: u32, cb: bool) -> u32 {
     if n.to_i32() <= 0 { return E_VALUE }
-    if e.cur == 0 { return 0 }
+    let no = e.cannot_wait()
+    if no != 0 { return no }
     let target = e.threads[e.me()].synced + n
     let left = if n > 1 && (target - e.vblanks).to_i32() > 0 { target - e.vblanks } else { 1 }
     e.wait_on(Wait { on: .Vblank, a: left, cb })
@@ -53,7 +54,7 @@ pub fn Emu.wait_vblank(mut e: Emu, n: u32, cb: bool) -> u32 {
 /// The same, but at once if it is in one.
 pub fn Emu.wait_vblank_now(mut e: Emu, cb: bool) -> u32 {
     if !e.in_vblank() { return e.wait_vblank(1, cb) }
-    if e.cur != 0 && !e.in_intr { e.threads[e.me()].synced = e.vblanks }
+    if !e.in_intr { e.threads[e.me()].synced = e.vblanks }
     e.answer(1, cb)
 }
 

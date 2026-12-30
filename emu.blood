@@ -36,7 +36,7 @@ pub const E_COUNT: u32 = 0x800201bd
 
 /// What a thread waits for.
 @derive(Copy, Eq)
-pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io, Umd, Tls, Pad }
+pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io, Umd, Tls, Pad, Async }
 
 @derive(Copy)
 pub struct Wait {
@@ -664,7 +664,7 @@ priv fn Emu.leave_callback(mut e: Emu) {
             e.wake(i, 0)
         }
         // Its object may have gone meanwhile.
-        if f.wait.id != 0 && !(f.wait.on is .ThreadEnd | .Umd) && !e.objs.any({ o => o.uid == f.wait.id }) { e.wake(i, E_DELETE) }
+        if f.wait.id != 0 && !(f.wait.on is .ThreadEnd | .Umd | .Async) && !e.objs.any({ o => o.uid == f.wait.id }) { e.wake(i, E_DELETE) }
         e.poke(f.wait.id)
     } else {
         // sceKernelCheckCallback runs everything that is pending.
@@ -713,6 +713,7 @@ priv fn Emu.enter_interrupt(mut e: Emu) {
     } else {
         let _ = try e.pending.remove(i)
     }
+    e.cpu.ll = false
     e.intr_cpu = e.cpu
     e.in_intr = true
     e.intr_uid = it.uid
@@ -835,7 +836,7 @@ pub fn Emu.arm(mut e: Emu, k: u64) {
 
 @overflow(wrap)
 priv fn Emu.next_event(e: Emu) -> u64 {
-    let at = e.next_vblank
+    let at = std.num.min(e.next_vblank, e.async_due())
     for p in e.pending { at = std.num.min(at, p.at) }
     for t in e.threads { if t.state == .Waiting { at = std.num.min(at, t.wait.until) } }
     for k in 0..e.objs.len() {
@@ -849,9 +850,12 @@ priv fn Emu.next_event(e: Emu) -> u64 {
 
 @overflow(wrap)
 priv fn Emu.events(mut e: Emu) {
+    e.async_events()
     if e.now >= e.next_vblank {
         e.next_vblank += FRAME_US * CLOCK_MHZ
         e.vblanks += 1
+        // Every trip through the kernel ends an `ll`.
+        e.cpu.ll = false
         if e.fb_next is .Some(f) {
             let (a, w, fmt) = f
             e.fb = a
@@ -902,6 +906,7 @@ pub fn Emu.run_until(mut e: Emu, until: u64) needs { Exec, std.sys.Fs } {
     while e.now < until && !e.exited {
         e.events()
         e.enter_interrupt()
+        e.async_begin()
         if !e.in_intr { e.resched() }
         let end = std.num.min(until, e.next_event())
         if e.cur == 0 && !e.in_intr {
@@ -965,6 +970,7 @@ priv fn Emu.syscall(mut e: Emu, code: u32) needs { std.sys.Fs } {
                 e.die("The program made an unknown system call (0x${hex(code)})")
                 return
             }
+            e.cpu.ll = false
             let nid = e.imports[i].1
             let before = e.cur
             let intr = e.in_intr

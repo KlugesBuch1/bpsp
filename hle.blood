@@ -391,65 +391,47 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
             if fd == 0x80010002 { e.warn("Not found: $p") }
             e.slowly(fd, IO_US)
         }
-        0x810c4bc3 => { // sceIoClose
-            let r = e.io.close(a0)
-            e.slowly(r, IO_US)
-        }
+        0x810c4bc3 => e.io_close(a0) // sceIoClose
         0x6a638d83 => { // sceIoRead
+            let busy = e.io_busy(a0)
+            if busy != 0 { return .Some(busy) }
             let n = e.io_read(a0, a1, a2)
             e.slowly(n, io_us(n))
         }
         0x42ec03ac => { // sceIoWrite
+            let busy = e.io_busy(a0)
+            if busy != 0 { return .Some(busy) }
             let n = e.io_write(a0, a1, a2)
             if a0 <= 2 { n } else { e.slowly(n, io_us(n)) }
         }
-        0x27eb27b8 => return e.wide(e.io_seek(a0, (a2.to_u64() | (a3.to_u64() << 32)).to_i64(), t0)) // sceIoLseek
-        0x68963324 => e.io_seek(a0, a1.to_i32().to_i64(), a2).to_u32() // sceIoLseek32
-        0x89aa9906 => { // sceIoOpenAsync
-            let p = e.mem.cstr(a0, 1023)
-            let fd = e.io.open_file(p, a1)
-            if fd.to_i32() < 0 {
-                // The failure shows up when the program waits for the open.
-                let bad = e.io.next_fd
-                e.io.next_fd += 1
-                e.io.open.push(Open { fd: bad, path: "", at: 0, flags: 0xffffffff, list: .None, pending: .None })
-                let _ = e.io_async(bad, fd.to_i32().to_i64().to_u64())
-                bad
-            } else {
-                let _ = e.io_async(fd, fd.to_u64())
-                fd
-            }
+        0x27eb27b8 => { // sceIoLseek
+            let busy = e.io_busy(a0)
+            return e.wide(if busy != 0 { busy.to_i32().to_i64().to_u64() } else { e.io_seek(a0, (a2.to_u64() | (a3.to_u64() << 32)).to_i64(), t0) })
         }
-        0xff5940b6 => { // sceIoCloseAsync
-            let .Some(h) = e.io.handle(a0) else { return .Some(0x80020323) }
-            e.io.open[h].flags = 0xffffffff
-            e.io_async(a0, 0)
+        0x68963324 => { // sceIoLseek32
+            let busy = e.io_busy(a0)
+            if busy != 0 { busy } else { e.io_seek(a0, a1.to_i32().to_i64(), a2).to_u32() }
         }
-        0xa0b5a7c2 => { // sceIoReadAsync
-            let n = e.io_read(a0, a1, a2)
-            e.io_async(a0, n.to_i32().to_i64().to_u64())
-        }
-        0x0facab19 => { // sceIoWriteAsync
-            let n = e.io_write(a0, a1, a2)
-            e.io_async(a0, n.to_i32().to_i64().to_u64())
-        }
-        0x71b19e77 => { // sceIoLseekAsync
-            let n = e.io_seek(a0, (a2.to_u64() | (a3.to_u64() << 32)).to_i64(), t0)
-            e.io_async(a0, n)
-        }
-        0x1b385d8f => { // sceIoLseek32Async
-            let n = e.io_seek(a0, a1.to_i32().to_i64(), a2)
-            e.io_async(a0, n)
-        }
-        0xe23eec33 | 0x35dbd746 | 0x3251ea56 | 0xcb05f8d6 => { // sceIoWaitAsync, sceIoWaitAsyncCB, sceIoPollAsync, sceIoGetAsyncStat
-            let at = if nid == 0xcb05f8d6 { a2 } else { a1 } // sceIoGetAsyncStat
-            e.io_wait_async(a0, at)
-        }
-        0xb293727f | 0xa12a0514 | 0xab96437f | 0xb8a740f4 | 0xb2a628c1 | 0x6d08a871 => 0 // sceIoChangeAsyncPriority, sceIoSetAsyncCallback, sceIoSync, sceIoChstat, sceIoAssign, sceIoUnassign
+        0x89aa9906 => e.async_open(e.mem.cstr(a0, 1023), a1) // sceIoOpenAsync
+        0xff5940b6 => e.async_start(a0, .Close) // sceIoCloseAsync
+        0xa0b5a7c2 => e.async_start(a0, .Read { at: a1, n: a2 }) // sceIoReadAsync
+        0x0facab19 => e.async_start(a0, .Write { at: a1, n: a2 }) // sceIoWriteAsync
+        0x71b19e77 => e.async_start(a0, .Seek { off: (a2.to_u64() | (a3.to_u64() << 32)).to_i64(), whence: t0 }) // sceIoLseekAsync
+        0x1b385d8f => e.async_start(a0, .Seek { off: a1.to_i32().to_i64(), whence: a2 }) // sceIoLseek32Async
+        0xe23eec33 => e.async_wait(a0, a1, false, false) // sceIoWaitAsync
+        0x35dbd746 => e.async_wait(a0, a1, false, true) // sceIoWaitAsyncCB
+        0x3251ea56 => e.async_wait(a0, a1, true, false) // sceIoPollAsync
+        0xcb05f8d6 => e.async_wait(a0, a2, a1 != 0, false) // sceIoGetAsyncStat
+        0xb293727f => e.async_priority(a0, a1) // sceIoChangeAsyncPriority
+        0xa12a0514 => e.async_callback(a0, a1, a2) // sceIoSetAsyncCallback
+        0xab96437f | 0xb2a628c1 | 0x6d08a871 => 0 // sceIoSync, sceIoAssign, sceIoUnassign
+        0xb8a740f4 => e.io_chstat(e.mem.cstr(a0, 1023), a1, a2) // sceIoChstat
         0x63632449 => e.io_ioctl() // sceIoIoctl
         0xe95a012b => { // sceIoIoctlAsync
+            let busy = e.io_busy(a0)
+            if busy != 0 { return .Some(busy) }
             let r = e.io_ioctl()
-            e.io_async(a0, r.to_i32().to_i64().to_u64())
+            e.async_start(a0, .Answer { r: r.to_i32().to_i64().to_u64() })
         }
         0x54f5fb11 => e.io_devctl() // sceIoDevctl
         0xace946e8 => { // sceIoGetstat
@@ -486,7 +468,7 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
             let p = e.mem.cstr(a0, 1023)
             let q = e.mem.cstr(a1, 1023)
             let r = e.io.rename(p, q)
-            e.slowly(r, IO_US)
+            if r == 0x80020322 { r } else { e.slowly(r, IO_US) }
         }
         0x55f4717d => { // sceIoChdir
             let p = e.mem.cstr(a0, 1023)
@@ -805,8 +787,8 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
 }
 
 /// How long calls on files take, at the least and for `n` bytes. Faster than a memory stick.
-const IO_US: u64 = 200
-priv fn io_us(n: u32) -> u64 { if n.to_i32() < 0 { IO_US } else { IO_US + n.to_u64() / 32 } }
+pub const IO_US: u64 = 200
+pub fn io_us(n: u32) -> u64 { if n.to_i32() < 0 { IO_US } else { IO_US + n.to_u64() / 32 } }
 
 /// Returns a 64-bit value in $v0 and $v1.
 @overflow(wrap)

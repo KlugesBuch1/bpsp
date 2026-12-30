@@ -9,6 +9,8 @@ pub struct File {
     /// When it was made and last changed, in microseconds since year 1.
     pub made: u64 = 0
     pub changed: u64 = 0
+    /// Read-only, as far as `sceIoGetstat` tells.
+    pub locked: bool = false
 }
 
 pub struct Open {
@@ -21,8 +23,17 @@ pub struct Open {
     pub list: Option<Vec<(str, bool, u64)>>
     /// Where the bytes are, if they are on the disc.
     pub span: Option<Span> = .None
-    /// Result of the last asynchronous call, not yet collected.
-    pub pending: Option<u64>
+    /// The asynchronous call that is going on or not yet collected.
+    pub job: Option<Job> = .None
+    /// The priority of the kernel's thread for them, once known.
+    pub prio: Option<u32> = .None
+    /// Told when a job is done, 0 for nobody.
+    pub callback: u32 = 0
+    pub callback_arg: u32 = 0
+    /// A thread waits for the job to end to close this.
+    pub closing: bool = false
+    /// Gone as soon as the result is collected.
+    pub dead: bool = false
 }
 
 /// A part of the disc. The program counts in units of `unit` bytes.
@@ -35,7 +46,8 @@ pub struct Io {
     pub dirs: Vec<str>
     pub open: Vec<Open>
     pub cwd: str
-    pub next_fd: u32
+    /// What new files get as `prio`.
+    pub async_prio: Option<u32> = .None
     /// The time, for new and changed files.
     pub now: u64 = 0
     /// Files and folders of saves that the program deleted, for the host to delete too.
@@ -49,12 +61,13 @@ const E_EXIST: u32 = 0x80010011
 const E_INVAL: u32 = 0x80010016
 const E_BADF: u32 = 0x80020323
 const E_NOTDIR: u32 = 0x80010014
+const E_ACCES: u32 = 0x8001000d
 const E_ROFS: u32 = 0x8001001e
 /// The disc cannot be read.
 const E_DISC: u32 = 0x80010005
 
 @overflow(wrap)
-pub fn Io.new() -> Io { Io { files: [], dirs: ["ms0:/", "ms0:/PSP", "ms0:/PSP/GAME", "ms0:/PSP/SAVEDATA"], open: [], cwd: "ms0:/", next_fd: 3 } }
+pub fn Io.new() -> Io { Io { files: [], dirs: ["ms0:/", "ms0:/PSP", "ms0:/PSP/GAME", "ms0:/PSP/SAVEDATA"], open: [], cwd: "ms0:/" } }
 
 /// `p` as an absolute path without `.`, `..` or doubled slashes. Device aliases share one name.
 @overflow(wrap)
@@ -191,6 +204,7 @@ pub fn Io.handle(io: Io, fd: u32) -> Option<u64> {
 pub fn Io.open_file(mut io: Io, path: str, flags: u32) -> u32 {
     if raw_unit(path) is .Some(unit) { if io.disc is .Some(d) { return io.add_open("umd:", flags, .Some(Span { sector: 0, size: d.size, unit })) } }
     let path = io.resolve(path)
+    if !known_device(path) { return E_NO_DEVICE }
     if path.starts_with("ms0:") && !plain_path(path) { return E_INVAL }
     if io.is_dir(path) { return if flags & 2 != 0 { 0x80010015 } else { E_NOENT } }
     if io.on_disc(path) is .Some(f) { return if flags & 2 != 0 { E_ROFS } else { io.add_open(path, flags, .Some(Span { sector: f.sector, size: f.size })) } }
@@ -211,11 +225,24 @@ pub fn Io.open_file(mut io: Io, path: str, flags: u32) -> u32 {
 }
 
 @overflow(wrap)
-priv fn Io.add_open(mut io: Io, path: str, flags: u32, span: Option<Span>) -> u32 {
-    let fd = io.next_fd
-    io.next_fd += 1
-    io.open.push(Open { fd, path: path.clone(), at: 0, flags, list: .None, span, pending: .None })
+pub fn Io.add_open(mut io: Io, path: str, flags: u32, span: Option<Span>) -> u32 {
+    let fd = io.new_fd()
+    if fd.to_i32() < 0 { return fd }
+    io.open.push(Open { fd, path: path.clone(), at: 0, flags, list: .None, span })
     fd
+}
+
+/// The lowest free number, or an error after 64 files.
+@overflow(wrap)
+priv fn Io.new_fd(io: Io) -> u32 {
+    let fd = 3u32
+    while io.handle(fd) is .Some(_) { fd += 1 }
+    if fd < 64 { fd } else { 0x80020320 }
+}
+
+/// Whether `path`, which `resolve` made, is on a device that a PSP has.
+pub fn known_device(path: str) -> bool {
+    ["ms0:", "disc0:", "host0:", "flash0:", "flash1:", "flash2:", "flash3:", "tty0:", "irda0:"].any({ d => path.starts_with(d) })
 }
 
 /// umd0: and the others are the whole disc, whatever path follows. All but the first count in sectors.
@@ -230,9 +257,9 @@ pub fn Io.open_dir(mut io: Io, path: str) -> u32 {
     if !io.is_dir(path) { return if io.find(path) is .Some(_) { E_NOTDIR } else { E_NOENT } }
     let list = io.children(path)
     list.reverse()
-    let fd = io.next_fd
-    io.next_fd += 1
-    io.open.push(Open { fd, path, at: 0, flags: 0, list: .Some(move list), pending: .None })
+    let fd = io.new_fd()
+    if fd.to_i32() < 0 { return fd }
+    io.open.push(Open { fd, path, at: 0, flags: 0, list: .Some(move list) })
     fd
 }
 
@@ -246,6 +273,9 @@ pub fn Io.close(mut io: Io, fd: u32) -> u32 {
 
 pub fn Io.remove(mut io: Io, path: str) -> u32 {
     let path = io.resolve(path)
+    if !known_device(path) { return E_NO_DEVICE }
+    if io.on_disc(path) is .Some(_) { return E_ROFS }
+    if io.is_dir(path) || io.open.any({ o => same(o.path, path) }) { return E_ACCES }
     let .Some(i) = io.find(path) else { return E_NOENT }
     let _ = try io.files.remove(i)
     io.forget(path)
@@ -262,8 +292,11 @@ priv fn Io.forget(mut io: Io, path: str) {
 @overflow(wrap)
 pub fn Io.remove_dir(mut io: Io, path: str) -> u32 {
     let path = io.resolve(path)
+    if !known_device(path) { return E_NO_DEVICE }
+    if io.on_disc(path) is .Some(_) { return E_ROFS }
+    if io.find(path) is .Some(_) { return E_ACCES }
     if !io.is_dir(path) || path.ends_with(":/") { return E_NOENT }
-    if io.children(path).len() > 2 { return 0x8001005a }
+    if io.children(path).len() > 2 { return E_ACCES }
     io.dirs.retain { d => !same(d, path) }
     io.forget(path)
     0
@@ -272,6 +305,8 @@ pub fn Io.remove_dir(mut io: Io, path: str) -> u32 {
 @overflow(wrap)
 pub fn Io.make_dir(mut io: Io, path: str) -> u32 {
     let path = io.resolve(path)
+    if !known_device(path) { return E_NO_DEVICE }
+    if path.ends_with(":/") { return E_INVAL }
     if io.is_dir(path) || io.find(path) is .Some(_) { return E_EXIST }
     let parent = path.clone()
     while parent.len() > 0 && !parent.ends_with("/") { parent = part(parent, 0, parent.len() - 1) }
@@ -284,19 +319,38 @@ pub fn Io.make_dir(mut io: Io, path: str) -> u32 {
 @overflow(wrap)
 pub fn Io.rename(mut io: Io, from: str, to: str) -> u32 {
     let a = io.resolve(from)
-    // A bare new name stays in the old one's directory.
-    let b = if to.contains("/") { io.resolve(to) } else {
-        let cut = a.len()
-        while cut > 0 && a.byte(cut - 1) != '/' { cut -= 1 }
-        "${part(a, 0, cut)}$to"
-    }
-    if io.find(b) is .Some(_) { return E_EXIST }
-    let .Some(i) = io.find(a) else { return E_NOENT }
-    io.files[i].path = b
-    io.files[i].dirty = true
+    let b = io.resolve(to)
+    if !plain_path(a) || !plain_path(b) { return E_INVAL }
+    if to.contains(":") && part(a, 0, a.find(":") ?? 0) != part(b, 0, b.find(":") ?? 0) { return 0x80020322 }
+    if io.on_disc(a) is .Some(_) { return E_ROFS }
+    // Only the last part of the new name counts: a file stays in its folder.
+    let b = "${part(a, 0, name_at(a))}${part(b, name_at(b), b.len())}"
+    if io.find(a) is .None && !io.is_dir(a) { return E_NOENT }
+    if io.find(b) is .Some(_) || io.is_dir(b) { return E_EXIST }
+    // A folder takes everything in it along.
+    for i in 0..io.dirs.len() { if same(io.dirs[i], a) || is_below(io.dirs[i], a) {
+        io.dirs[i] = "$b${part(io.dirs[i], a.len(), io.dirs[i].len())}"
+    } }
+    for i in 0..io.files.len() { if same(io.files[i].path, a) || is_below(io.files[i].path, a) {
+        let old = io.files[i].path.clone()
+        io.files[i].path = "$b${part(old, a.len(), old.len())}"
+        io.files[i].dirty = true
+        io.forget(old)
+    } }
     io.forget(a)
     0
 }
+
+/// Where the last part of `path` begins.
+@overflow(wrap)
+priv fn name_at(path: str) -> u64 {
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
+    cut
+}
+
+@overflow(wrap)
+priv fn is_below(path: str, dir: str) -> bool { path.len() > dir.len() && path.byte(dir.len()) == '/' && same(part(path, 0, dir.len()), dir) }
 
 // Calls.
 
@@ -305,7 +359,8 @@ pub fn Emu.io_read(mut e: Emu, fd: u32, at: u32, n: u32) -> u32 needs { std.sys.
     if fd <= 2 { return 0 }
     let .Some(h) = e.io.handle(fd) else { return E_BADF }
     if e.io.open[h].flags & 1 == 0 || e.io.open[h].list is .Some(_) { return E_BADF }
-    if n.to_i32() < 0 { return E_INVAL }
+    if at == 0 { return E_INVAL }
+    if at >> 31 == 1 || n >> 31 == 1 { return E_ILLEGAL_ADDR }
     if e.io.open[h].span is .Some(s) {
         let .Some(d) = std.mem.replace(mut e.io.disc, .None) else { return E_BADF }
         let from = std.num.min(e.io.open[h].at * s.unit, s.size)
@@ -323,19 +378,21 @@ pub fn Emu.io_read(mut e: Emu, fd: u32, at: u32, n: u32) -> u32 needs { std.sys.
     let from = std.num.min(e.io.open[h].at, e.io.files[f].data.len())
     let len = std.num.min(n.to_u64(), e.io.files[f].data.len() - from)
     e.mem.write(at, e.io.files[f].data.view_of()[from..from + len])
-    e.io.open[h].at = from + len
+    e.io.open[h].at += len
     len.to_u32()
 }
 
 @overflow(wrap)
 pub fn Emu.io_write(mut e: Emu, fd: u32, at: u32, n: u32) -> u32 {
-    if n.to_i32() < 0 { return E_INVAL }
     if fd <= 2 {
+        if n.to_i32() < 0 { return E_INVAL }
         if fd != 0 { e.print(e.mem.bytes(at, n).to_vec()) }
         return n
     }
     let .Some(h) = e.io.handle(fd) else { return E_BADF }
     if e.io.open[h].flags & 2 == 0 || e.io.open[h].list is .Some(_) { return E_BADF }
+    if at == 0 { return E_INVAL }
+    if at >> 31 == 1 || n >> 31 == 1 { return E_ILLEGAL_ADDR }
     let .Some(f) = e.io.find(e.io.open[h].path) else { return E_BADF }
     let src = e.mem.bytes(at, n)
     let len = src.len()
@@ -359,10 +416,10 @@ pub fn Emu.io_seek(mut e: Emu, fd: u32, off: i64, whence: u32) -> u64 {
         0 => 0i64
         1 => e.io.open[h].at.to_i64()
         2 => size.to_i64()
-        _ => return E_INVAL.to_i32().to_i64().to_u64()
+        _ => return 0xffffffff80020324
     }
     let to = base.wrapping_add(off)
-    if to < 0 { return E_INVAL.to_i32().to_i64().to_u64() }
+    if to < 0 || to > 0xffffffff { return E_INVAL.to_i32().to_i64().to_u64() }
     e.io.open[h].at = to.to_u64()
     to.to_u64()
 }
@@ -373,7 +430,8 @@ const OLD: u64 = 63902822400000000
 /// Writes a `SceIoStat`: mode, attributes, size and times. Folders all are from the same day.
 @overflow(wrap)
 priv fn Emu.put_stat(mut e: Emu, at: u32, dir: bool, size: u64, made: u64, changed: u64) {
-    e.mem.fill(at, 0, 88)
+    // The six private words after this stay as they are.
+    e.mem.fill(at, 0, 64)
     e.mem.w32(at, if dir { 0x11ff } else { 0x21ff })
     e.mem.w32(at + 4, if dir { 0x10 } else { 0x20 })
     e.mem.w64(at + 8, size)
@@ -395,6 +453,8 @@ pub fn Emu.io_stat(mut e: Emu, path: str, at: u32) -> u32 {
         e.put_disc_stat(at, f)
         return 0
     }
+    if !known_device(p) { return E_NO_DEVICE }
+    if p == "ms0:/" { return E_INVAL }
     if e.io.is_dir(p) {
         e.put_stat(at, true, 0, OLD, OLD)
         return 0
@@ -403,6 +463,19 @@ pub fn Emu.io_stat(mut e: Emu, path: str, at: u32) -> u32 {
     let n = e.io.files[f].data.len()
     let (made, changed) = (e.io.files[f].made, e.io.files[f].changed)
     e.put_stat(at, false, n, made, changed)
+    if e.io.files[f].locked {
+        e.mem.w32(at, 0x216d)
+        e.mem.w32(at + 4, 0x21)
+    }
+    0
+}
+
+/// `sceIoChstat`: of all that `bits` can choose, only whether a file may be written means something here.
+pub fn Emu.io_chstat(mut e: Emu, path: str, at: u32, bits: u32) -> u32 {
+    let p = e.io.resolve(path)
+    let .Some(f) = e.io.find(p) else { return if e.io.is_dir(p) { 0 } else { E_NOENT } }
+    if bits & 1 != 0 { e.io.files[f].locked = e.mem.r32(at) & 0x92 == 0 }
+    if bits & 2 != 0 { e.io.files[f].locked = e.mem.r32(at.wrapping_add(4)) & 1 != 0 }
     0
 }
 
@@ -430,25 +503,6 @@ pub fn Emu.io_chdir(mut e: Emu, path: str) -> u32 {
     let p = e.io.resolve(path)
     if !e.io.is_dir(p) { return E_NOENT }
     e.io.cwd = p
-    0
-}
-
-/// Asynchronous calls do their work at once and park the result for `sceIoWaitAsync`.
-@overflow(wrap)
-pub fn Emu.io_async(mut e: Emu, fd: u32, r: u64) -> u32 {
-    let .Some(h) = e.io.handle(fd) else { return E_BADF }
-    e.io.open[h].pending = .Some(r)
-    0
-}
-
-@overflow(wrap)
-pub fn Emu.io_wait_async(mut e: Emu, fd: u32, at: u32) -> u32 {
-    let .Some(h) = e.io.handle(fd) else { return E_BADF }
-    let .Some(r) = e.io.open[h].pending else { return 0x8002032a }
-    e.mem.w64(at, r)
-    e.io.open[h].pending = .None
-    // An asynchronous close or failed open ends the handle here.
-    if e.io.open[h].flags == 0xffffffff { let _ = e.io.close(fd) }
     0
 }
 

@@ -6,6 +6,7 @@ namespace bpsp
 @overflow(wrap)
 pub fn Emu.acquire(mut e: Emu, mut w: Wait, tid: u32) -> Option<u32> {
     if w.on is .Umd { return if e.umd_state() & w.a != 0 { .Some(0) } else { .None } }
+    if w.on is .Async { return if e.async_collect(w.id & 0xffff, w.a) { .Some(w.b) } else { .None } }
     let kind: Kind = match w.on {
         .Sema => .Sema
         .Flag => .Flag

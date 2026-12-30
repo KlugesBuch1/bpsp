@@ -1,0 +1,229 @@
+/// `sceIo*Async`: the kernel does the work in a thread of its own per file, whose priority decides when it
+/// starts. The program collects the result later.
+namespace bpsp
+
+const E_ASYNC_BUSY: u32 = 0x80020329
+const E_NO_ASYNC: u32 = 0x8002032a
+const E_NO_DEVICE: u32 = 0x80020321
+
+pub enum Work {
+    Open { path: str, flags: u32 }
+    Close
+    Read { at: u32, n: u32 }
+    Write { at: u32, n: u32 }
+    Seek { off: i64, whence: u32 }
+    /// Already done when it was asked for.
+    Answer { r: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum Stage { Queued, Running, Done }
+
+pub struct Job {
+    pub work: Work
+    pub stage: Stage = .Queued
+    pub prio: u32
+    pub result: u64 = 0
+    pub ends: u64 = 0
+}
+
+/// What a thread waits for that waits for file `fd`; no other object has such a number.
+priv fn wait_id(fd: u32) -> u32 { 0x40000000 | fd }
+
+priv fn wide_code(r: u32) -> u64 { r.to_i32().to_i64().to_u64() }
+
+/// Programs for newer firmware may not close a file before they have the result.
+priv fn Emu.is_strict(e: Emu) -> bool { e.sdk_version > 0x02060010 }
+
+/// Why a call on `fd` has to fail now, 0 if it may go on.
+pub fn Emu.io_busy(e: Emu, fd: u32) -> u32 {
+    let .Some(h) = e.io.handle(fd) else { return 0 }
+    if e.io.open[h].job is .Some(_) { E_ASYNC_BUSY } else { 0 }
+}
+
+/// `sceIoReadAsync` and the others.
+pub fn Emu.async_start(mut e: Emu, fd: u32, move work: Work) -> u32 {
+    let .Some(h) = e.io.handle(fd) else { return E_BADF }
+    if e.io.open[h].job is .Some(_) { return E_ASYNC_BUSY }
+    let need: u32 = match work { .Read { .. } => 1, .Write { .. } => 2, _ => 0 }
+    if e.io.open[h].flags & need != need { return E_BADF }
+    // Old programs keep the priority of the first caller, new ones use that of each.
+    let prio = e.io.open[h].prio ?? e.io.async_prio ?? e.my_prio()
+    if e.io.open[h].prio is .None && !e.is_strict() { e.io.open[h].prio = .Some(prio) }
+    e.io.open[h].job = .Some(Job { work: move work, prio })
+    // Waking the kernel's thread turns this back on.
+    e.dispatch_off = false
+    0
+}
+
+priv fn Emu.my_prio(e: Emu) -> u32 { if e.cur == 0 { 0x20 } else { e.threads[e.me()].prio } }
+
+pub fn Emu.async_open(mut e: Emu, path: str, flags: u32) -> u32 {
+    if !known_device(e.io.resolve(path)) { return E_NO_DEVICE }
+    let fd = e.io.add_open(path, flags, .None)
+    if fd.to_i32() < 0 { return fd }
+    let r = e.async_start(fd, .Open { path: path.clone(), flags })
+    if r == 0 { fd } else { r }
+}
+
+/// Lets the kernel start what is queued, as far as no more urgent thread wants the CPU.
+@overflow(wrap)
+pub fn Emu.async_begin(mut e: Emu) needs { std.sys.Fs } {
+    if e.in_intr || ((e.dispatch_off || e.intr_off) && e.cur != 0) { return }
+    loop {
+        let best: Option<u64> = .None
+        for h in 0..e.io.open.len() {
+            let .Some(j) = e.io.open[h].job else { continue }
+            if j.stage != .Queued { continue }
+            if best is .Some(b) { if j.prio >= (e.io.open[b].prio_now()) { continue } }
+            best = .Some(h)
+        }
+        let .Some(h) = best else { return }
+        let p = e.io.open[h].prio_now()
+        if e.cur != 0 && e.threads[e.me()].state == .Ready {
+            if p >= e.my_prio() { return }
+        } else if e.threads.any({ t => t.state == .Ready && !t.suspended && t.prio < p }) { return }
+        e.async_run(h)
+    }
+}
+
+priv fn Open.prio_now(o: Open) -> u32 { match o.job { .Some(j) => j.prio, .None => 0xffff } }
+
+@overflow(wrap)
+priv fn Emu.async_run(mut e: Emu, h: u64) needs { std.sys.Fs } {
+    let .Some(j) = std.mem.replace(mut e.io.open[h].job, .None) else { return }
+    let fd = e.io.open[h].fd
+    let us = IO_US
+    let r = match j.work {
+        .Open { path, flags } => {
+            let r = e.io.open_file(path, flags)
+            if r == 0x80010002 { e.warn("Not found: $path") }
+            // Into the handle that the program already has.
+            if r.to_i32() >= 0 { if e.io.handle(r) is .Some(k) {
+                let (_f, p, span, fl) = (r, e.io.open[k].path.clone(), e.io.open[k].span, e.io.open[k].flags)
+                e.io.open[h].path = p
+                e.io.open[h].span = span
+                e.io.open[h].flags = fl
+                let _ = e.io.close(r)
+                wide_code(fd)
+            } else { wide_code(r) } } else {
+                e.io.open[h].dead = true
+                wide_code(r)
+            }
+        }
+        .Close => {
+            e.io.open[h].dead = true
+            0u64
+        }
+        .Read { at, n } => {
+            let r = e.io_read(fd, at, n)
+            us = io_us(r)
+            wide_code(r)
+        }
+        .Write { at, n } => {
+            let r = e.io_write(fd, at, n)
+            us = io_us(r)
+            wide_code(r)
+        }
+        .Seek { off, whence } => {
+            us = 0
+            e.io_seek(fd, off, whence)
+        }
+        .Answer { r } => {
+            us = 0
+            r
+        }
+    }
+    e.io.open[h].job = .Some(Job { work: .Answer { r }, stage: .Running, prio: j.prio, result: r, ends: e.now + us * CLOCK_MHZ })
+    if us == 0 { e.async_end(h) }
+}
+
+/// When the next running job is done.
+pub fn Emu.async_due(e: Emu) -> u64 {
+    let at = NEVER
+    for o in e.io.open { if o.job is .Some(j) { if j.stage == .Running { at = std.num.min(at, j.ends) } } }
+    at
+}
+
+/// Ends the jobs whose time is up.
+pub fn Emu.async_events(mut e: Emu) {
+    // Collecting a result can remove a handle.
+    let fds: Vec<u32> = []
+    for o in e.io.open { if o.job is .Some(j) { if j.stage == .Running && j.ends <= e.now { fds.push(o.fd) } } }
+    for fd in fds { if e.io.handle(fd) is .Some(h) { e.async_end(h) } }
+}
+
+priv fn Emu.async_end(mut e: Emu, h: u64) {
+    let .Some(j) = std.mem.replace(mut e.io.open[h].job, .None) else { return }
+    let (fd, cb, arg, closing) = (e.io.open[h].fd, e.io.open[h].callback, e.io.open[h].callback_arg, e.io.open[h].closing)
+    let last = e.io.open[h].dead
+    e.io.open[h].job = .Some(Job { work: move j.work, stage: .Done, prio: j.prio, result: j.result })
+    if last { e.poke(wait_id(fd)) }
+    if cb != 0 { let _ = e.notify(cb, arg) }
+    if !last { e.poke(wait_id(fd)) }
+    if closing { let _ = e.io.close(fd) }
+}
+
+/// The result of `fd` for a waiting or asking thread, if there is one.
+pub fn Emu.async_collect(mut e: Emu, fd: u32, at: u32) -> bool {
+    let .Some(h) = e.io.handle(fd) else { return false }
+    let .Some(j) = e.io.open[h].job else { return false }
+    if j.stage != .Done { return false }
+    if at != 0 { e.mem.w64(at, j.result) }
+    if e.io.open[h].closing { return true }
+    e.io.open[h].job = .None
+    if e.io.open[h].dead { let _ = e.io.close(fd) }
+    true
+}
+
+/// `sceIoWaitAsync`, `sceIoWaitAsyncCB`, `sceIoPollAsync` and `sceIoGetAsyncStat`, which can be either.
+pub fn Emu.async_wait(mut e: Emu, fd: u32, at: u32, poll: bool, cb: bool) -> u32 {
+    if e.in_intr { return E_CONTEXT }
+    if at == 0 && e.is_strict() { return 0x800200d3 }
+    let .Some(h) = e.io.handle(fd) else { return E_BADF }
+    let .Some(_) = e.io.open[h].job else { return E_NO_ASYNC }
+    let late = e.io.open[h].closing
+    if !late && e.async_collect(fd, at) { return e.answer(0, cb) }
+    if poll { return 1 }
+    // Whoever only comes when another thread is closing the file finds it gone in the end.
+    e.wait_on(Wait { on: .Async, id: wait_id(fd), a: at, b: if late { 0x80020199 } else { 0 }, cb })
+}
+
+/// `sceIoClose` of a file with something asynchronous going on.
+@overflow(wrap)
+pub fn Emu.io_close(mut e: Emu, fd: u32) -> u32 {
+    if e.in_intr { return E_CONTEXT }
+    let .Some(h) = e.io.handle(fd) else { return e.io.close(fd) }
+    let .Some(j) = e.io.open[h].job else { return e.slowly(e.io.close(fd), IO_US) }
+    if e.is_strict() { return E_ASYNC_BUSY }
+    let no = e.cannot_wait()
+    if no != 0 { return no }
+    if j.stage == .Running {
+        e.io.open[h].closing = true
+        return e.wait_on(Wait { on: .Io, until: j.ends })
+    }
+    let r = e.io.close(fd)
+    for i in e.waiters(wait_id(fd)) { e.wake(i, E_DELETE) }
+    e.slowly(r, IO_US)
+}
+
+/// `sceIoSetAsyncCallback`
+pub fn Emu.async_callback(mut e: Emu, fd: u32, cb: u32, arg: u32) -> u32 {
+    let .Some(h) = e.io.handle(fd) else { return E_BADF }
+    if e.obj(cb, .Callback) is .None { return 0x800200d2 }
+    e.io.open[h].callback = cb
+    e.io.open[h].callback_arg = arg
+    0
+}
+
+/// `sceIoChangeAsyncPriority`: -1 for the caller's own, and for file -1 the default for new files.
+pub fn Emu.async_priority(mut e: Emu, fd: u32, prio: u32) -> u32 {
+    if prio != 0xffffffff && (prio < 0x08 || prio > 0x77) { return E_PRIORITY }
+    if fd == 0xffffffff {
+        e.io.async_prio = if prio == 0xffffffff { .None } else { .Some(prio) }
+        return 0
+    }
+    let .Some(h) = e.io.handle(fd) else { return E_BADF }
+    e.io.open[h].prio = if prio != 0xffffffff { .Some(prio) } else if e.is_strict() { .None } else { .Some(e.my_prio()) }
+    0
+}
