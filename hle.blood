@@ -251,47 +251,41 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
             was
         }
         0x5f10d406 | 0x3b84732d => { // sceKernelCpuResumeIntr, sceKernelCpuResumeIntrWithSync
-            e.intr_off = a0 == 0
+            e.intr_off = a0 != 1
             0
         }
         0xb55249d2 => if e.intr_off { 0 } else { 1 } // sceKernelIsCpuIntrEnable
         0x47a0b729 => if a0 == 0 { 1 } else { 0 } // sceKernelIsCpuIntrSuspended
-        0xca04a2b9 => { // sceKernelRegisterSubIntrHandler
-            if a0 >= 67 || a1 >= 32 { return .Some(0x80020065) }
-            if e.sub_intrs.any({ s => s.line == a0 && s.no == a1 }) { return .Some(0x80020067) }
-            e.sub_intrs.push(SubIntr { line: a0, no: a1, entry: a2, arg: a3, on: false })
-            0
-        }
-        0xd61e6961 => { // sceKernelReleaseSubIntrHandler
-            if a0 >= 67 || a1 >= 32 { return .Some(0x80020065) }
-            let n = e.sub_intrs.len()
-            e.sub_intrs.retain { s => s.line != a0 || s.no != a1 }
-            if e.sub_intrs.len() == n { 0x80020068 } else { 0 }
-        }
-        0xfb8e22ec | 0x8a389411 => { // sceKernelEnableSubIntr, sceKernelDisableSubIntr
-            if a0 >= 67 || a1 >= 32 { return .Some(0x80020065) }
-            for i in 0..e.sub_intrs.len() {
-                if e.sub_intrs[i].line == a0 && e.sub_intrs[i].no == a1 { e.sub_intrs[i].on = nid == 0xfb8e22ec } // sceKernelEnableSubIntr
-            }
-            0
-        }
+        0xca04a2b9 => e.sub_register(a0, a1, a2, a3) // sceKernelRegisterSubIntrHandler
+        0xd61e6961 => e.sub_release(a0, a1) // sceKernelReleaseSubIntrHandler
+        0xfb8e22ec => e.sub_enable(a0, a1, true) // sceKernelEnableSubIntr
+        0x8a389411 => e.sub_enable(a0, a1, false) // sceKernelDisableSubIntr
 
         // Memory.
         0x237dbd4f => { // sceKernelAllocPartitionMemory
-            if a1 == 0 { return .Some(0x80020001) }
-            if a0 < 1 || a0 > 9 || a0 == 7 { return .Some(0x800200d6) }
-            if a0 != 2 && a0 != 6 { return .Some(0x800200d1) }
             if a2 > 4 { return .Some(0x800200d8) }
+            if a1 == 0 { return .Some(0x80020001) }
+            if e.bad_partition(a0) is .Some(r) { return .Some(if r == 0x800200d1 { 0x800200d6 } else { r }) }
             if a2 >= 3 && (t0 == 0 || t0 & (t0 - 1) != 0) { return .Some(0x800200e4) }
             let uid = e.uid()
             let name = e.name_arg(a1)
-            if e.alloc(name, a2, a3, t0, uid) is .None { 0x800200d9 } else { uid }
+            if e.alloc_in(a0, name, a2, a3, t0, uid) is .None { 0x800200d9 } else { uid }
         }
         0xb6d61d02 => if e.free_named(a0) { 0 } else { 0x800200cb } // sceKernelFreePartitionMemory
         0x9d9a5ba1 => { // sceKernelGetBlockHeadAddr
             for b in e.blocks { if b.uid == a0 { return .Some(b.addr) } }
-            0x800200cb
+            0
         }
+        0xb6168720 | 0xfe707fdf => e.block_create(a0, a1, a2, a3) // sceKernelAllocMemoryBlock
+        0xfed55504 | 0x50f61d8a => if e.free_named(a0) { 0 } else { 0x800200cb } // sceKernelFreeMemoryBlock
+        0x1036adff | 0xdb83a952 => { // sceKernelGetMemoryBlockPtr
+            for b in e.blocks { if b.uid == a0 {
+                e.mem.w32(a1, b.addr)
+                return .Some(0)
+            } }
+            0
+        }
+        0x2a3e5280 => e.query_memory(a0, a1, a2) // sceKernelQueryMemoryInfo
         0xa291f107 => e.free_memory().0 // sceKernelMaxFreeMemSize
         0xf919f628 => e.free_memory().1 // sceKernelTotalFreeMemSize
         0x3fc9ae6a => 0x06060110 // sceKernelDevkitVersion
@@ -500,52 +494,43 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         }
 
         // Display.
-        0x0e20f177 => { // sceDisplaySetMode
-            if a0 != 0 { return .Some(0x80000107) }
-            if a1 != 480 || a2 != 272 { return .Some(0x80000104) }
-            e.display_mode = (a0, a1, a2)
-            0
-        }
+        0x0e20f177 => e.display_mode_set(a0, a1, a2) // sceDisplaySetMode
         0xdea197d4 => { // sceDisplayGetMode
+            if (a0 | a1 | a2) >> 31 == 1 { return .Some(0x80000023) }
             if a0 != 0 { e.mem.w32(a0, e.display_mode.0) }
             if a1 != 0 { e.mem.w32(a1, e.display_mode.1) }
             if a2 != 0 { e.mem.w32(a2, e.display_mode.2) }
             0
         }
-        0x289d82fe => { // sceDisplaySetFrameBuf
-            if a3 > 1 { return .Some(0x80000107) }
-            if a0 != 0 && (!e.mem.ok(a0) || a0 & 15 != 0) { return .Some(0x80000103) }
-            if a1 & 63 != 0 { return .Some(0x80000104) }
-            if a2 > 3 { return .Some(0x80000108) }
-            if a3 == 0 {
-                e.fb = a0
-                e.fb_width = a1
-                e.fb_format = a2
-                e.fb_next = .None
-            } else { e.fb_next = .Some((a0, a1, a2)) }
+        0x289d82fe => e.frame_set(a0, a1, a2, a3) // sceDisplaySetFrameBuf
+        0x31c4baa8 => { // sceDisplayGetBrightness
+            if (a0 | a1) >> 31 == 1 { return .Some(0x80000023) }
+            if a0 != 0 { e.mem.w32(a0, 60) }
+            if a1 != 0 { e.mem.w32(a1, 0) }
             0
         }
-        0xeeda2e54 => { // sceDisplayGetFrameBuf
-            let now = (e.fb, e.fb_width, e.fb_format)
-            let f = if a3 == 1 { e.fb_next ?? now } else { now }
-            if a0 != 0 { e.mem.w32(a0, f.0) }
-            if a1 != 0 { e.mem.w32(a1, f.1) }
-            if a2 != 0 { e.mem.w32(a2, f.2) }
+        0xbf79f646 => { // sceDisplayGetResumeMode
+            if a0 >> 31 == 1 { return .Some(0x80000023) }
+            if a0 != 0 { e.mem.w32(a0, 0) }
             0
         }
-        0x984c27e7 => e.wait_on(Wait { on: .Vblank, a: 1 }) // sceDisplayWaitVblankStart
-        0x46f186c3 => e.wait_on(Wait { on: .Vblank, a: 1, cb: true }) // sceDisplayWaitVblankStartCB
-        0x36cdfade => if e.in_vblank() { 1 } else { e.wait_on(Wait { on: .Vblank, a: 1 }) } // sceDisplayWaitVblank
-        0x8eb9ec49 => if e.in_vblank() { 1 } else { e.wait_on(Wait { on: .Vblank, a: 1, cb: true }) } // sceDisplayWaitVblankCB
-        0x40f1469c => if a0.to_i32() <= 0 { 0x800001fe } else { e.wait_on(Wait { on: .Vblank, a: a0 }) } // sceDisplayWaitVblankStartMulti
-        0x77ed8b3a => if a0.to_i32() <= 0 { 0x800001fe } else { e.wait_on(Wait { on: .Vblank, a: a0, cb: true }) } // sceDisplayWaitVblankStartMultiCB
+        0xeeda2e54 => e.frame_get() // sceDisplayGetFrameBuf
+        0x984c27e7 => e.wait_vblank(1, false) // sceDisplayWaitVblankStart
+        0x46f186c3 => e.wait_vblank(1, true) // sceDisplayWaitVblankStartCB
+        0x36cdfade => e.wait_vblank_now(false) // sceDisplayWaitVblank
+        0x8eb9ec49 => e.wait_vblank_now(true) // sceDisplayWaitVblankCB
+        0x40f1469c => e.wait_vblank(a0, false) // sceDisplayWaitVblankStartMulti
+        0x77ed8b3a => e.wait_vblank(a0, true) // sceDisplayWaitVblankStartMultiCB
         0x9c6eaad7 => e.vblanks // sceDisplayGetVcount
         0x4d4e10ec => if e.in_vblank() { 1 } else { 0 } // sceDisplayIsVblank
-        0xb4f378fa => if e.fb != 0 { 1 } else { 0 } // sceDisplayIsForeground
+        0x21038913 => if e.in_vsync() { 1 } else { 0 } // sceDisplayIsVsync
+        0x69b53541 => e.vblank_rest() // sceDisplayGetVblankRest
+        0xb4f378fa => if e.shown { 1 } else { 0 } // sceDisplayIsForeground
         0x773dd3a3 => e.hcount() // sceDisplayGetCurrentHcount
-        0x210eab3a => e.vblanks * 286 + e.hcount() // sceDisplayGetAccumulatedHcount
+        0x210eab3a => e.lines_total() // sceDisplayGetAccumulatedHcount
+        0xa83ef139 => e.lines_adjust(a0) // sceDisplayAdjustAccumulatedHcount
         0xdba6c4c4 => { // sceDisplayGetFramePerSec
-            e.cpu.f[0] = 0x426fc28f // 59.94006
+            e.cpu.f[0] = 0x426fc29f // 59.94006
             return .None
         }
         0x7ed59bc4 | 0xa544c486 => 0 // sceDisplaySetHoldMode, sceDisplaySetResumeMode
@@ -588,11 +573,7 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         0x4c06e472 => e.ge_continue() // sceGeContinue
 
         // Buttons.
-        0x6a2774f3 => { // sceCtrlSetSamplingCycle
-            let was = e.ctrl_cycle
-            e.ctrl_cycle = a0
-            was
-        }
+        0x6a2774f3 => e.pad_cycle(a0) // sceCtrlSetSamplingCycle
         0x02baad91 => { // sceCtrlGetSamplingCycle
             e.mem.w32(a0, e.ctrl_cycle)
             0
@@ -607,24 +588,14 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
             e.mem.w32(a0, e.ctrl_mode)
             0
         }
-        0x3a622550 => e.pad(a0, a1, false) // sceCtrlPeekBufferPositive
-        0xc152080a => e.pad(a0, a1, true) // sceCtrlPeekBufferNegative
-        0x1f803938 | 0x60b81f86 => { // sceCtrlReadBufferPositive, sceCtrlReadBufferNegative
-            // A read waits for the next sample, taken once a frame.
-            let n = e.pad(a0, a1, nid == 0x60b81f86) // sceCtrlReadBufferNegative
-            if n.to_i32() < 0 { return .Some(n) }
-            e.wait_on(Wait { on: .Vblank, a: 1, b: n })
-        }
-        0xb1d0e5cd | 0x0b588501 => { // sceCtrlPeekLatch, sceCtrlReadLatch
-            let (now, was) = (e.buttons, e.latch)
-            e.mem.w32(a0, now & ~was)
-            e.mem.w32(a0 + 4, was & ~now)
-            e.mem.w32(a0 + 8, now)
-            e.mem.w32(a0 + 12, ~now)
-            if nid == 0x0b588501 { e.latch = now } // sceCtrlReadLatch
-            1
-        }
-        0xa7144800 | 0x687660fa => 0 // sceCtrlSetIdleCancelThreshold, sceCtrlGetIdleCancelThreshold
+        0x3a622550 => e.pad_peek(a0, a1, false) // sceCtrlPeekBufferPositive
+        0xc152080a => e.pad_peek(a0, a1, true) // sceCtrlPeekBufferNegative
+        0x1f803938 => e.pad_read(a0, a1, false) // sceCtrlReadBufferPositive
+        0x60b81f86 => e.pad_read(a0, a1, true) // sceCtrlReadBufferNegative
+        0xb1d0e5cd => e.pad_latch(a0, false) // sceCtrlPeekLatch
+        0x0b588501 => e.pad_latch(a0, true) // sceCtrlReadLatch
+        0xa7144800 => e.pad_idle_set(a0, a1) // sceCtrlSetIdleCancelThreshold
+        0x687660fa => e.pad_idle_get(a0, a1) // sceCtrlGetIdleCancelThreshold
 
         // Sound.
         0x5ec81c55 => e.audio_reserve(a0, a1, a2) // sceAudioChReserve
@@ -846,28 +817,6 @@ priv fn Emu.wide(mut e: Emu, v: u64) -> Option<u32> {
 
 @overflow(wrap)
 priv fn Emu.unix_micros(e: Emu) -> u64 { e.epoch + e.micros() - 62135596800000000 }
-
-@overflow(wrap)
-priv fn Emu.line_us(e: Emu) -> u64 { e.now + FRAME_US * CLOCK_MHZ - e.next_vblank }
-/// Vblank lasts from line 272 to 286; time in a frame counts from its start.
-priv fn Emu.in_vblank(e: Emu) -> bool { e.line_us() / CLOCK_MHZ < 731 }
-@overflow(wrap)
-priv fn Emu.hcount(e: Emu) -> u32 { ((e.line_us() / CLOCK_MHZ * 286 / FRAME_US + 272) % 286).to_u32() }
-
-@overflow(wrap)
-priv fn Emu.pad(mut e: Emu, at: u32, n: u32, negative: bool) -> u32 {
-    if n > 64 { return 0x80000104 }
-    let t = e.micros().to_u32()
-    for i in 0..n {
-        let p = at + i * 16
-        e.mem.w32(p, t)
-        e.mem.w32(p + 4, if negative { ~e.buttons } else { e.buttons })
-        let (x, y) = if e.ctrl_mode == 1 { e.stick } else { (128u32, 128u32) }
-        e.mem.w32(p + 8, x | (y << 8))
-        e.mem.w32(p + 12, 0)
-    }
-    if n == 0 { 0 } else { 1 }
-}
 
 /// A small `printf`: %d %i %u %x %X %p %s %c %%, with widths and zero padding.
 @overflow(wrap)

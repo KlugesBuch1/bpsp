@@ -1,0 +1,200 @@
+/// `sceDisplay*` and `sceCtrl*`: the picture, its timing and the buttons.
+namespace bpsp
+
+const E_BUSY: u32 = 0x80000021
+const E_PRIVILEGE: u32 = 0x80000023
+const E_POINTER: u32 = 0x80000103
+const E_SIZE: u32 = 0x80000104
+const E_SYNC: u32 = 0x80000107
+const E_FORMAT: u32 = 0x80000108
+const E_VALUE: u32 = 0x800001fe
+
+/// A picture has this many lines, and the first of them are the vertical blank.
+const LINES: u32 = 286
+const BLANK_US: u64 = 818
+
+/// Microseconds since the last vertical blank began.
+@overflow(wrap)
+priv fn Emu.frame_us(e: Emu) -> u64 { (e.now + FRAME_US * CLOCK_MHZ).saturating_sub(e.next_vblank) / CLOCK_MHZ }
+
+/// The line of the picture, counted from the start of the vertical blank.
+@overflow(wrap)
+pub fn Emu.hcount(e: Emu) -> u32 { (std.num.min(e.frame_us(), FRAME_US - 1) * LINES.to_u64() / FRAME_US).to_u32() }
+
+pub fn Emu.in_vblank(e: Emu) -> bool { e.frame_us() < BLANK_US }
+/// The pulse for the screen is at the end of the blank.
+pub fn Emu.in_vsync(e: Emu) -> bool { e.in_vblank() && e.frame_us() >= BLANK_US - 100 }
+
+/// Lines left of the vertical blank, -1 outside.
+@overflow(wrap)
+pub fn Emu.vblank_rest(e: Emu) -> u32 { if e.in_vblank() { 14 - e.hcount() } else { 0xffffffff } }
+
+/// Lines since the program started or since the count was set.
+@overflow(wrap)
+pub fn Emu.lines_total(e: Emu) -> u32 { (e.vblanks * LINES + e.hcount() + e.hcount_shift) & 0x7fffffff }
+
+@overflow(wrap)
+pub fn Emu.lines_adjust(mut e: Emu, n: u32) -> u32 {
+    if n.to_i32() < 0 { return E_VALUE }
+    e.hcount_shift += n - e.lines_total()
+    0
+}
+
+/// Waits for the start of a vertical blank, the `n`th since the last such wait if that is still to come.
+@overflow(wrap)
+pub fn Emu.wait_vblank(mut e: Emu, n: u32, cb: bool) -> u32 {
+    if n.to_i32() <= 0 { return E_VALUE }
+    if e.cur == 0 { return 0 }
+    let target = e.threads[e.me()].synced + n
+    let left = if n > 1 && (target - e.vblanks).to_i32() > 0 { target - e.vblanks } else { 1 }
+    e.wait_on(Wait { on: .Vblank, a: left, cb })
+}
+
+/// The same, but at once if it is in one.
+pub fn Emu.wait_vblank_now(mut e: Emu, cb: bool) -> u32 {
+    if !e.in_vblank() { return e.wait_vblank(1, cb) }
+    if e.cur != 0 && !e.in_intr { e.threads[e.me()].synced = e.vblanks }
+    e.answer(1, cb)
+}
+
+pub fn Emu.display_mode_set(mut e: Emu, mode: u32, w: u32, h: u32) -> u32 {
+    if mode != 0 { return E_SYNC }
+    if w != 480 || h != 272 { return E_SIZE }
+    e.display_mode = (mode, w, h)
+    let r = e.wait_vblank(1, false)
+    if r == E_CAN_NOT_WAIT || r == E_CONTEXT { 0 } else { r }
+}
+
+/// The picture's address now, and the width and format that count from the next vertical blank at the latest.
+pub fn Emu.frame_set(mut e: Emu, at: u32, width: u32, format: u32, sync: u32) -> u32 {
+    if sync > 1 { return E_SYNC }
+    let place = at & 0x1fffffff
+    let there = (place >= 0x04000000 && place < 0x04800000) || (place >= RAM_BASE && place < 0x10000000)
+    if at != 0 && (at & 15 != 0 || !there || at >> 29 == 1 || at >> 29 == 6 || at >> 29 == 7) { return E_POINTER }
+    if width & 63 != 0 || (width == 0 && at != 0) { return E_SIZE }
+    if format > 3 { return E_FORMAT }
+    if sync == 1 {
+        e.fb_next = .Some((at, width, format))
+        return 0
+    }
+    // Only the address can change in the middle of a picture.
+    let (_a, w, f) = e.fb_next ?? (0u32, e.fb_width, e.fb_format)
+    if width != w || format != f { return E_SYNC }
+    e.fb = at
+    if e.fb_next is .Some(_) { e.fb_next = .Some((at, w, f)) }
+    0
+}
+
+pub fn Emu.frame_get(mut e: Emu) -> u32 {
+    let (at, width, format, sync) = (e.a(0), e.a(1), e.a(2), e.a(3))
+    if sync > 1 { return E_SYNC }
+    if (at | width | format) >> 31 == 1 { return E_PRIVILEGE }
+    if at == 0 { return E_POINTER }
+    let (next, w, f) = e.fb_next ?? (e.fb, e.fb_width, e.fb_format)
+    e.mem.w32(at, if sync == 1 { next } else { e.fb })
+    if width != 0 { e.mem.w32(width, w) }
+    if format != 0 { e.mem.w32(format, f) }
+    0
+}
+
+// Buttons. The kernel takes a sample at every vertical blank and keeps the last 64.
+
+@derive(Copy)
+pub struct PadSample { pub time: u32 = 0, pub buttons: u32 = 0, pub stick: u32 = 0x8080 }
+const SAMPLES: u32 = 64
+
+/// Takes a sample of the buttons.
+@overflow(wrap)
+pub fn Emu.pad_sample(mut e: Emu) {
+    let (x, y) = if e.ctrl_mode == 1 { e.stick } else { (128u32, 128u32) }
+    e.pads[(e.pad_count % SAMPLES).to_u64()] = PadSample { time: e.micros().to_u32(), buttons: e.buttons, stick: x | (y << 8) }
+    e.pad_count += 1
+    // What changed since the program last read the latch.
+    e.latch_make = e.latch_make | (e.buttons & ~e.latch)
+    e.latch_break = e.latch_break | (~e.buttons & e.latch)
+    e.latch_press = e.latch_press | e.buttons
+    e.latch_release = e.latch_release | ~e.buttons
+    e.latch = e.buttons
+    e.latch_count += 1
+}
+
+/// Writes the last `n` samples and answers how many.
+@overflow(wrap)
+pub fn Emu.pad_peek(mut e: Emu, at: u32, n: u32, negative: bool) -> u32 {
+    if n > SAMPLES { return E_SIZE }
+    for i in 0..n {
+        let s = e.pads[((e.pad_count - n + i) % SAMPLES).to_u64()]
+        let p = at + i * 16
+        e.mem.w32(p, s.time)
+        e.mem.w32(p + 4, if negative { ~s.buttons } else { s.buttons })
+        e.mem.w32(p + 8, s.stick)
+        e.mem.w32(p + 12, 0)
+    }
+    e.spend((n / 5).to_u64())
+    n
+}
+
+/// The same for samples the program has not read yet, of which it waits for one if there is none.
+@overflow(wrap)
+pub fn Emu.pad_read(mut e: Emu, at: u32, n: u32, negative: bool) -> u32 {
+    if n > SAMPLES || n == 0 { return E_SIZE }
+    let no = e.cannot_wait()
+    if no != 0 { return no }
+    let new = std.num.min(e.pad_count - e.pad_seen, SAMPLES)
+    if new == 0 { return e.wait_on(Wait { on: .Pad, a: at, b: if negative { 1 } else { 0 } }) }
+    e.pad_seen = e.pad_count
+    e.pad_peek(at, std.num.min(n, new), negative)
+}
+
+/// Gives the sample just taken to the threads that wait for one.
+@overflow(wrap)
+pub fn Emu.pad_serve(mut e: Emu) {
+    for i in 0..e.threads.len() {
+        if e.threads[i].state != .Waiting || !(e.threads[i].wait.on is .Pad) { continue }
+        let w = e.threads[i].wait
+        let r = e.pad_peek(w.a, 1, w.b == 1)
+        e.pad_seen = e.pad_count
+        e.wake(i, r)
+    }
+}
+
+/// `sceCtrlPeekLatch`, `sceCtrlReadLatch`: what was pressed, let go, held and up since the last read, and
+/// how many samples that were.
+pub fn Emu.pad_latch(mut e: Emu, at: u32, read: bool) -> u32 {
+    let n = e.latch_count
+    e.mem.w32(at, e.latch_make)
+    e.mem.w32(at.wrapping_add(4), e.latch_break)
+    e.mem.w32(at.wrapping_add(8), e.latch_press)
+    e.mem.w32(at.wrapping_add(12), e.latch_release)
+    if read {
+        e.latch_make = 0
+        e.latch_break = 0
+        e.latch_press = 0
+        e.latch_release = 0
+        e.latch_count = 0
+    }
+    n
+}
+
+/// 0 samples at every vertical blank, anything else is a time in microseconds.
+pub fn Emu.pad_cycle(mut e: Emu, us: u32) -> u32 {
+    // shortcut: samples come at every vertical blank whatever the program asks for, until one needs more.
+    if us != 0 && (us < 5555 || us > 20000) { return E_VALUE }
+    let was = e.ctrl_cycle
+    e.ctrl_cycle = us
+    was
+}
+
+/// How far the stick has to move to count as use of the PSP: -1 never, up to 128.
+pub fn Emu.pad_idle_set(mut e: Emu, reset: u32, back: u32) -> u32 {
+    for v in [reset, back] { if v.to_i32() < -1 || v.to_i32() > 128 { return E_VALUE } }
+    e.idle = (reset, back)
+    0
+}
+
+pub fn Emu.pad_idle_get(mut e: Emu, reset: u32, back: u32) -> u32 {
+    if (reset | back) >> 31 == 1 { return E_PRIVILEGE }
+    if reset != 0 { e.mem.w32(reset, e.idle.0) }
+    if back != 0 { e.mem.w32(back, e.idle.1) }
+    0
+}

@@ -134,7 +134,7 @@ pub fn Emu.load_module(mut e: Emu, file: [u8]) -> u64 fails { LoadError } {
     let gp = e.mem.r32(info + 32)
     let entry = u32_at(d, 24)
     let m = Module {
-        uid, name: e.mem.cstr(info + 4, 28), entry: if entry == 0xffffffff { 0 } else { base + entry },
+        uid, attr: e.mem.r16(info), name: e.mem.cstr(info + 4, 28), entry: if entry == 0xffffffff { 0 } else { base + entry },
         gp, base: if relocatable { base } else { lo }, size: hi - (if relocatable { 0 } else { lo }),
     }
     e.link_exports(e.mem.r32(info + 36), e.mem.r32(info + 40))
@@ -318,7 +318,7 @@ pub fn Emu.sys_load_module(mut e: Emu) -> u32 needs { std.sys.Fs } {
         let uid = e.uid()
         let name = std.text.from_utf8_lossy(data.view_of()[10..std.num.min(data.len(), 38)])
         e.warn("Encrypted module left out: $path")
-        e.modules.push(Module { uid, name, entry: 0, gp: 0, base: 0, size: 0 })
+        e.modules.push(Module { uid, attr: 0, name, entry: 0, gp: 0, base: 0, size: 0 })
         return uid
     }
     let r = try { Option<u64>.Some(e.load_module(data)?) } catch { _ => Option<u64>.None }

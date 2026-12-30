@@ -120,3 +120,25 @@ test "memory is handed out from both ends and comes back" {
     assert e.free_named(1) && e.free_named(2) && !e.free_named(2)
     assert e.free_memory() == (all, all)
 }
+
+test "sub-interrupts: one handler can turn off the next, and enabling works before there is a handler" {
+    let e = Emu.new()
+    assert e.sub_enable(30, 2, true) == 0
+    assert e.sub_register(30, 2, 0x08900000, 7) == 0
+    assert e.sub_register(30, 2, 0x08900000, 7) == 0x80020067
+    assert e.sub_intrs[0].on && e.sub_intrs[0].arg == 7
+    assert e.sub_register(30, 17, 0x08900000, 0) == 0x80020065
+    assert e.sub_release(30, 2) == 0
+    assert e.sub_release(30, 2) == 0x80020068
+}
+
+test "display: only the address changes at once, the format waits for the vertical blank" {
+    let e = Emu.new()
+    assert e.frame_set(0x04000000, 512, 3, 1) == 0
+    assert e.frame_set(0x04088000, 512, 0, 0) == 0x80000107
+    assert e.frame_set(0x04088000, 512, 3, 0) == 0
+    assert e.fb == 0x04088000
+    assert e.frame_set(0x04088001, 512, 3, 0) == 0x80000103
+    assert e.frame_set(0x04088000, 500, 3, 1) == 0x80000104
+    assert e.frame_set(0x04088000, 512, 4, 1) == 0x80000108
+}

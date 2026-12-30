@@ -278,8 +278,9 @@ priv fn regimm(mut c: Cpu, op: u32, at: u32) {
 priv fn special2(mut c: Cpu, op: u32, at: u32) {
     match op & 63 {
         0x00 => {} // halt
-        0x24 => set(mut c, op >> 16, 0) // mfic
-        0x26 => {} // mtic
+        // The interrupt switch belongs to the kernel.
+        0x24 => c.stop = .Syscall { code: SYS_MFIC | ((op >> 16) & 31) }
+        0x26 => c.stop = .Syscall { code: SYS_MTIC | ((op >> 16) & 31) }
         _ => c.stop = .Fault { pc: at, op }
     }
 }

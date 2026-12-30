@@ -137,14 +137,27 @@ pub fn Emu.add_block(mut e: Emu, name: str, addr: u32, size: u32, uid: u32) {
 
 /// Allocates `size` bytes low, high (1) or at `want` (2). 3 and 4 are low and high aligned to `want`.
 @overflow(wrap)
-pub fn Emu.alloc(mut e: Emu, name: str, how: u32, size: u32, want: u32, uid: u32) -> Option<u32> {
-    if size == 0 || size > USER_HI - USER_LO { return .None }
+pub fn Emu.alloc(mut e: Emu, name: str, how: u32, size: u32, want: u32, uid: u32) -> Option<u32> { e.alloc_in(2, name, how, size, want, uid) }
+
+/// Where memory partition `p` begins and ends. 5 is the volatile memory, 1 and the rest the kernel's.
+priv fn partition(p: u32) -> (u32, u32) {
+    match p {
+        2 | 6 => (USER_LO, USER_HI)
+        5 => (0x08400000, USER_LO)
+        _ => (0x08300000, 0x08400000)
+    }
+}
+
+@overflow(wrap)
+pub fn Emu.alloc_in(mut e: Emu, p: u32, name: str, how: u32, size: u32, want: u32, uid: u32) -> Option<u32> {
+    let (first, end) = partition(p)
+    if size == 0 || size > end - first { return .None }
     let size = (size + 255) & 0xffffff00
     let align = if how >= 3 { std.num.max(want, 256) } else { 256 }
     let best: Option<u32> = .None
-    let lo = USER_LO
+    let lo = first
     for i in 0..e.blocks.len() + 1 {
-        let hi = if i < e.blocks.len() { e.blocks[i].addr } else { USER_HI }
+        let hi = std.num.min(if i < e.blocks.len() { e.blocks[i].addr } else { end }, end)
         if hi > lo && hi - lo >= size {
             match how {
                 0 | 3 => {
@@ -173,6 +186,32 @@ pub fn Emu.free_named(mut e: Emu, uid: u32) -> bool {
     let n = e.blocks.len()
     e.blocks.retain { b => b.uid != uid }
     e.blocks.len() < n
+}
+
+/// `sceKernelAllocMemoryBlock`: low (0) or high (1) in the program's memory.
+pub fn Emu.block_create(mut e: Emu, name: u32, how: u32, size: u32, opt: u32) -> u32 {
+    if name == 0 { return 0x80020001 }
+    if how > 1 { return 0x800200d8 }
+    if opt != 0 && e.mem.r32(opt) != 4 { return 0x800200d2 }
+    let uid = e.uid()
+    if e.alloc(e.name_arg(name), how, size, 0, uid) is .None { 0x800200d9 } else { uid }
+}
+
+/// `sceKernelQueryMemoryInfo`: the partition and the block that address `a` lies in.
+@overflow(wrap)
+pub fn Emu.query_memory(mut e: Emu, a: u32, partition: u32, block: u32) -> u32 {
+    if (a | partition | block) >> 31 == 1 { return 0x800200d1 }
+    let p = a & 0x1fffffff
+    if p < RAM_BASE || p >= USER_HI { return E_ILLEGAL_ADDR }
+    if block != 0 {
+        let found = 0u32
+        for b in e.blocks { if a >= b.addr && a < b.addr + b.size { found = b.uid } }
+        if found == 0 { return 0x800200cb }
+        if e.modules.any({ m => m.uid == found }) { return 0x800200d1 }
+        e.mem.w32(block, found)
+    }
+    if partition != 0 { e.mem.w32(partition, if p >= USER_LO { 2 } else if p >= 0x08400000 { 5 } else if p >= 0x08300000 { 4 } else { 1 }) }
+    0
 }
 
 /// (largest free block, total free bytes)
@@ -673,21 +712,25 @@ pub fn Emu.mbx_refer(mut e: Emu) -> u32 {
     e.put_info(e.a(1), name, w)
 }
 
-/// Why a program may not allocate in memory partition `p`, if it may not. 2 and 6 are its own.
-priv fn bad_partition(p: u32) -> Option<u32> {
-    if p < 1 || p > 6 { .Some(0x800200d2) } else if p == 2 || p == 6 { .None } else { .Some(0x800200d1) }
+/// Why a program may not allocate in memory partition `p`, if it may not. 2, 5 and 6 are its own, the others
+/// are for modules of the kernel.
+pub fn Emu.bad_partition(e: Emu, p: u32) -> Option<u32> {
+    if p < 1 || p > 6 { .Some(0x800200d2) } else if p == 2 || p == 5 || p == 6 || e.is_kernel() { .None } else { .Some(0x800200d1) }
 }
+
+/// Whether the program is a module of the kernel, as some homebrew is.
+pub fn Emu.is_kernel(e: Emu) -> bool { !e.modules.is_empty() && e.modules[0].attr & 0x1000 != 0 }
 
 @overflow(wrap)
 pub fn Emu.pipe_create(mut e: Emu) -> u32 {
     if e.a(0) == 0 { return E_NO_MEMORY }
-    if bad_partition(e.a(1)) is .Some(r) { return r }
+    if e.bad_partition(e.a(1)) is .Some(r) { return r }
     if e.a(2) & 0xffffae00 != 0 { return E_ATTR }
     let size = e.a(3)
     let name = e.name_arg(e.a(0))
     let uid = e.add(Obj { uid: 0, kind: .Pipe, name: name.clone(), attr: e.a(2), size })
     if uid == E_NO_MEMORY { return uid }
-    if size > 0 && e.alloc(name, (e.a(2) >> 14) & 1, size, 0, uid) is .None {
+    if size > 0 && e.alloc_in(e.a(1), name, (e.a(2) >> 14) & 1, size, 0, uid) is .None {
         e.objs.retain { o => o.uid != uid }
         return E_NO_MEMORY
     }
@@ -777,7 +820,7 @@ priv fn Emu.pool_stride(e: Emu, size: u32, opt: u32) -> Option<u32> {
 @overflow(wrap)
 pub fn Emu.fpl_create(mut e: Emu) -> u32 {
     if e.a(0) == 0 { return E_NO_MEMORY }
-    if bad_partition(e.a(1)) is .Some(r) { return r }
+    if e.bad_partition(e.a(1)) is .Some(r) { return r }
     if e.a(2) & 0xffffbe00 != 0 { return E_ATTR }
     let (size, n, opt) = (e.a(3), e.a(4), e.a(5))
     if size == 0 || n == 0 || size.to_u64() * n.to_u64() > 0xffffffff { return 0x800201b7 }
@@ -785,7 +828,7 @@ pub fn Emu.fpl_create(mut e: Emu) -> u32 {
     let name = e.name_arg(e.a(0))
     let uid = e.add(Obj { uid: 0, kind: .Fpl, name: name.clone(), attr: e.a(2), size: bs, max: n, arg: size })
     if uid == E_NO_MEMORY { return uid }
-    let .Some(at) = e.alloc(name, (e.a(2) >> 14) & 1, bs * n, 0, uid) else {
+    let .Some(at) = e.alloc_in(e.a(1), name, (e.a(2) >> 14) & 1, bs * n, 0, uid) else {
         e.objs.retain { o => o.uid != uid }
         return E_NO_MEMORY
     }
@@ -830,7 +873,7 @@ pub fn Emu.fpl_refer(mut e: Emu) -> u32 {
 @overflow(wrap)
 pub fn Emu.vpl_create(mut e: Emu) -> u32 {
     if e.a(0) == 0 { return 0x80020001 }
-    if bad_partition(e.a(1)) is .Some(r) { return r }
+    if e.bad_partition(e.a(1)) is .Some(r) { return r }
     if e.a(2) & 0xffffbc00 != 0 { return E_ATTR }
     let asked = e.a(3)
     if asked == 0 { return 0x800201b7 }
@@ -839,7 +882,7 @@ pub fn Emu.vpl_create(mut e: Emu) -> u32 {
     let name = e.name_arg(e.a(0))
     let uid = e.add(Obj { uid: 0, kind: .Vpl, name: name.clone(), attr: e.a(2), size: size - 0x20 })
     if uid == E_NO_MEMORY { return uid }
-    let .Some(at) = e.alloc(name, (e.a(2) >> 14) & 1, size, 0, uid) else {
+    let .Some(at) = e.alloc_in(e.a(1), name, (e.a(2) >> 14) & 1, size, 0, uid) else {
         e.objs.retain { o => o.uid != uid }
         return E_NO_MEMORY
     }
@@ -883,7 +926,7 @@ pub fn Emu.vpl_refer(mut e: Emu) -> u32 {
 @overflow(wrap)
 pub fn Emu.tls_create(mut e: Emu) -> u32 {
     if e.a(0) == 0 { return E_NO_MEMORY }
-    if e.a(1) != 5 { if bad_partition(e.a(1)) is .Some(r) { return r } }
+    if e.bad_partition(e.a(1)) is .Some(r) { return r }
     if e.a(2) & 0xffffbefe != 0 { return E_ATTR }
     let (size, n) = (e.a(3), e.a(4))
     if size == 0 || n == 0 || size.to_u64() * n.to_u64() > 0xffffffff { return 0x800201b7 }
@@ -895,7 +938,7 @@ pub fn Emu.tls_create(mut e: Emu) -> u32 {
     // The id says which one it is.
     let id = (e.uid() << 7) | (index << 3) | 1
     if stride.to_u64() * n.to_u64() > 0xffffffff { return E_NO_MEMORY }
-    let .Some(at) = e.alloc(name, (e.a(2) >> 14) & 1, stride * n, 0, id) else { return E_NO_MEMORY }
+    let .Some(at) = e.alloc_in(e.a(1), name, (e.a(2) >> 14) & 1, stride * n, 0, id) else { return E_NO_MEMORY }
     let r = e.add(Obj { uid: id, kind: .Tls, name, attr: e.a(2), size: stride, max: n, arg: size, addr: at, count: index })
     if r != id { let _ = e.free_named(id) }
     r

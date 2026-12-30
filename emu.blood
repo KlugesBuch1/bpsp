@@ -36,7 +36,7 @@ pub const E_COUNT: u32 = 0x800201bd
 
 /// What a thread waits for.
 @derive(Copy, Eq)
-pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io, Umd, Tls }
+pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io, Umd, Tls, Pad }
 
 @derive(Copy)
 pub struct Wait {
@@ -89,6 +89,8 @@ pub struct Thread {
     pub frames: Vec<Frame>
     pub ran: u64
     pub preempted: u32
+    /// The vertical blank it last waited for.
+    pub synced: u32 = 0
     pub released: u32
 }
 
@@ -141,13 +143,15 @@ pub struct Interrupt {
     pub uid: u32
     /// Not before this time.
     pub at: u64 = 0
+    /// Run the handlers for this interrupt line from number `a0` on instead of `entry`.
+    pub line: u32 = 0
 }
 
 @derive(Copy)
 pub struct SubIntr { pub line: u32, pub no: u32, pub entry: u32, pub arg: u32, pub on: bool }
 
 pub struct Module {
-    pub uid: u32, pub name: str, pub entry: u32, pub gp: u32, pub base: u32, pub size: u32
+    pub uid: u32, pub attr: u32, pub name: str, pub entry: u32, pub gp: u32, pub base: u32, pub size: u32
 }
 
 pub struct Emu {
@@ -193,7 +197,20 @@ pub struct Emu {
     pub fb_next: Option<(u32, u32, u32)> = .None
     pub display_mode: (u32, u32, u32)
     pub buttons: u32 = 0
+    /// The last samples of the buttons, and how many there were and the program has read.
+    pub pads: [PadSample; 64]
+    pub pad_count: u32 = 0
+    pub pad_seen: u32 = 0
     pub latch: u32 = 0
+    pub latch_make: u32 = 0
+    pub latch_break: u32 = 0
+    pub latch_press: u32 = 0
+    pub latch_release: u32 = 0
+    pub latch_count: u32 = 0
+    pub idle: (u32, u32)
+    pub hcount_shift: u32 = 0
+    /// Whether there is a picture since the last vertical blank.
+    pub shown: bool = true
     pub stick: (u32, u32)
     pub ctrl_mode: u32 = 0
     pub ctrl_cycle: u32 = 0
@@ -218,7 +235,7 @@ pub struct Emu {
 
 @overflow(wrap)
 pub fn Emu.new() -> Emu {
-    let e = Emu { cpu: Cpu.new(), mem: Mem.new(), jit: Jit.new(), ge: Ge.new(), io: Io.new(), audio: Audio.new(), intr_cpu: Cpu.new(), display_mode: (0, 480, 272), stick: (128, 128) }
+    let e = Emu { cpu: Cpu.new(), mem: Mem.new(), jit: Jit.new(), ge: Ge.new(), io: Io.new(), audio: Audio.new(), intr_cpu: Cpu.new(), display_mode: (0, 480, 272), stick: (128, 128), idle: (0xffffffff, 0xffffffff), pads: [PadSample {}; 64] }
     // Where guest functions the kernel calls return to: `syscall` with a code no import can have.
     e.mem.w32(RET_THREAD, sys_op(SYS_THREAD_RET))
     e.mem.w32(RET_CALLBACK, sys_op(SYS_CALLBACK_RET))
@@ -232,6 +249,9 @@ const RET_CALLBACK: u32 = 0x08000110
 const RET_INTR: u32 = 0x08000120
 pub const RET_MODULE: u32 = 0x08000130
 const SYS_THREAD_RET: u32 = 0xffff0
+// Not calls but the instructions `mfic` and `mtic`, with the register in the low bits.
+pub const SYS_MFIC: u32 = 0xfff00
+pub const SYS_MTIC: u32 = 0xfff20
 const SYS_CALLBACK_RET: u32 = 0xffff1
 const SYS_INTR_RET: u32 = 0xffff2
 const SYS_MODULE_RET: u32 = 0xffff3
@@ -676,7 +696,23 @@ priv fn Emu.enter_interrupt(mut e: Emu) {
     if e.pending.is_empty() || e.in_intr || e.intr_off { return }
     let .Some(i) = e.pending.find_index({ p => p.at <= e.now }) else { return }
     let it = e.pending[i]
-    let _ = try e.pending.remove(i)
+    if it.line != 0 {
+        // Looked up one by one, because a handler may turn off or release the next.
+        let next = 32u32
+        for s in e.sub_intrs { if s.line == it.line && s.on && s.entry != 0 && s.no >= it.a0 { next = std.num.min(next, s.no) } }
+        let .Some(k) = e.sub_intrs.find_index({ s => s.line == it.line && s.no == next }) else {
+            let _ = try e.pending.remove(i)
+            if it.line == 30 { e.after_vblank() }
+            return
+        }
+        e.pending[i].a0 = next + 1
+        e.now += 10 * CLOCK_MHZ
+        it.entry = e.sub_intrs[k].entry
+        it.a0 = next
+        it.a1 = e.sub_intrs[k].arg
+    } else {
+        let _ = try e.pending.remove(i)
+    }
     e.intr_cpu = e.cpu
     e.in_intr = true
     e.intr_uid = it.uid
@@ -713,9 +749,59 @@ priv fn Emu.leave_interrupt(mut e: Emu) {
 /// Raises sub-interrupt handlers for `line` (30 is vblank, 25 the GE).
 @overflow(wrap)
 priv fn Emu.raise(mut e: Emu, line: u32) {
-    for s in e.sub_intrs.clone() {
-        if s.line == line && s.on {
-            e.interrupt(Interrupt { entry: s.entry, a0: s.no, a1: s.arg, a2: 0, gp: e.main_gp(), uid: 0 })
+    if e.pending.any({ p => p.line == line }) { return }
+    e.pending.push(Interrupt { entry: 0, a0: 0, a1: 0, a2: 0, gp: e.main_gp(), uid: 0, line })
+}
+
+/// Why a program may not have sub-interrupt `no` of `line`; the lines are those of the kernel of a real PSP.
+priv fn bad_sub(line: u32, no: u32) -> bool { 
+    no >= 32 || match line {
+        7 | 10 | 12 | 15 | 16 | 17 | 18 | 19 | 20 | 22 | 23 | 24 | 26 | 31 | 36 | 50 | 56 | 57 | 58 | 59 | 60 | 61 | 65 => true
+        _ => line >= 67
+    }
+}
+
+pub fn Emu.sub_register(mut e: Emu, line: u32, no: u32, entry: u32, arg: u32) -> u32 {
+    // The kernel has the upper half for itself.
+    if line == 30 && ((no >= 18 && no <= 20) || (no >= 24 && no <= 26)) { return 0x80020067 }
+    if bad_sub(line, no) || no >= 16 || line == 4 || line == 6 || line == 21 { return 0x80020065 }
+    if line != 25 && line != 30 { return 0x80020068 }
+    if e.sub_intrs.find_index({ s => s.line == line && s.no == no }) is .Some(k) {
+        if e.sub_intrs[k].entry != 0 { return 0x80020067 }
+        e.sub_intrs[k].entry = entry
+        e.sub_intrs[k].arg = arg
+    } else { e.sub_intrs.push(SubIntr { line, no, entry, arg, on: false }) }
+    0
+}
+
+pub fn Emu.sub_release(mut e: Emu, line: u32, no: u32) -> u32 {
+    if bad_sub(line, no) { return 0x80020065 }
+    let n = e.sub_intrs.len()
+    e.sub_intrs.retain { s => s.line != line || s.no != no || s.entry == 0 }
+    if e.sub_intrs.len() == n { 0x80020068 } else { 0 }
+}
+
+/// Turns a sub-interrupt on or off, which works before it has a handler too.
+pub fn Emu.sub_enable(mut e: Emu, line: u32, no: u32, on: bool) -> u32 {
+    if line >= 67 || no >= 32 { return 0x80020065 }
+    if e.sub_intrs.find_index({ s => s.line == line && s.no == no }) is .Some(k) { e.sub_intrs[k].on = on }
+    else { e.sub_intrs.push(SubIntr { line, no, entry: 0, arg: 0, on }) }
+    0
+}
+
+/// What the kernel does at a vertical blank once the program's handlers are through.
+@overflow(wrap)
+priv fn Emu.after_vblank(mut e: Emu) {
+    e.now += 45 * CLOCK_MHZ
+    e.pad_sample()
+    e.pad_serve()
+    for i in 0..e.threads.len() {
+        if e.threads[i].state == .Waiting && e.threads[i].wait.on is .Vblank {
+            if e.threads[i].wait.a <= 1 {
+                e.threads[i].synced = e.vblanks
+                e.threads[i].wait.on = .Io
+                e.threads[i].wait.until = e.now + 15 * CLOCK_MHZ
+            } else { e.threads[i].wait.a -= 1 }
         }
     }
 }
@@ -773,15 +859,8 @@ priv fn Emu.events(mut e: Emu) {
             e.fb_format = fmt
             e.fb_next = .None
         }
-        for i in 0..e.threads.len() {
-            if e.threads[i].state == .Waiting && e.threads[i].wait.on is .Vblank { 
-                // Those who wait hear of it a little later than the interrupt handlers.
-                if e.threads[i].wait.a <= 1 {
-                    e.threads[i].wait.on = .Io
-                    e.threads[i].wait.until = e.now + 55 * CLOCK_MHZ
-                } else { e.threads[i].wait.a -= 1 }
-            }
-        }
+        e.shown = e.fb != 0
+        e.now += 15 * CLOCK_MHZ
         e.raise(30)
     }
     for i in 0..e.threads.len() {
@@ -869,6 +948,8 @@ priv fn Emu.syscall(mut e: Emu, code: u32) needs { std.sys.Fs } {
         }
         SYS_CALLBACK_RET => e.leave_callback()
         SYS_INTR_RET => e.leave_interrupt()
+        n if n >= SYS_MFIC && n < SYS_MTIC => set(mut e.cpu, code, if e.intr_off { 0 } else { 1 })
+        n if n >= SYS_MTIC && n < SYS_MTIC + 32 => e.intr_off = e.cpu.g(code) != 1
         SYS_MODULE_RET => {
             let me = e.me()
             let v = e.cpu.r[2]

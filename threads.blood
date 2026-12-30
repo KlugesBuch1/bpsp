@@ -5,7 +5,7 @@ namespace bpsp
 pub fn Emu.thread_create(mut e: Emu, name: str, entry: u32, prio: u32, stack: u32, attr: u32) -> u32 {
     if attr & 0x000f0f0f != 0 && attr & 0x0fff0000 & 0xff8fffff != 0 { return E_ATTR }
     if stack < 0x200 { return E_STACK_SIZE }
-    if prio < 0x08 || prio > 0x77 { return E_PRIORITY }
+    if e.bad_priority(prio) { return E_PRIORITY }
     if entry != 0 && !e.mem.ok(entry) { return E_ENTRY }
     if e.threads.len() >= MAX_THREADS { return E_NO_MEMORY }
     let size = (stack + 255) & 0xffffff00
@@ -23,6 +23,9 @@ pub fn Emu.thread_create(mut e: Emu, name: str, entry: u32, prio: u32, stack: u3
     e.spend(170 + (size / 256).to_u64())
     uid
 }
+
+/// Programs may use priorities 0x08 to 0x77, modules of the kernel some more.
+priv fn Emu.bad_priority(e: Emu, p: u32) -> bool { if e.is_kernel() { p < 1 || p > 0x7e } else { p < 0x08 || p > 0x77 } }
 
 /// Starts thread `i` with a copy of `len` bytes at `arg` on its stack.
 @overflow(wrap)
@@ -209,7 +212,7 @@ pub fn Emu.sys_thread_priority(mut e: Emu) -> u32 {
     let .Some(i) = e.target(e.a(0)) else { return E_UNKNOWN_THID }
     let p = if e.a(1) == 0 { e.threads[e.me()].prio } else { e.a(1) }
     if e.threads[i].state == .Dormant { return E_DORMANT }
-    if p < 0x08 || p > 0x77 { return E_PRIORITY }
+    if e.bad_priority(p) { return E_PRIORITY }
     e.threads[i].prio = p
     if e.threads[i].state == .Ready { e.to_back(i) }
     if e.threads[i].uid == e.cur { e.yield() }
@@ -230,7 +233,7 @@ pub fn Emu.yield(mut e: Emu) {
 pub fn Emu.sys_rotate(mut e: Emu) -> u32 {
     let me = e.me()
     let p = if e.a(0) == 0 { e.threads[me].prio } else { e.a(0) }
-    if p < 0x08 || p > 0x77 { return E_PRIORITY }
+    if e.bad_priority(p) { return E_PRIORITY }
     if p == e.threads[me].prio {
         e.yield()
         return 0
@@ -276,7 +279,7 @@ priv fn status_bits(t: Thread, running: bool) -> u32 {
 
 priv fn wait_type(w: Wait) -> u32 {
     match w.on {
-        .Vblank | .Audio | .Io | .Umd | .Tls => 4
+        .Vblank | .Audio | .Io | .Umd | .Tls | .Pad => 4
         .Nothing => 0
         .Sleep => 1
         .Delay => 2
