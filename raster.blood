@@ -710,7 +710,7 @@ pub fn line(mut m: Mem, pal: [u32; 512], p: Pipe, a: Vert, b: Vert) {
 @overflow(wrap)
 pub fn sprite(mut m: Mem, pal: [u32; 512], p: Pipe, a: Vert, b: Vert) -> u64 {
     let z = depth(b.z)
-    if !p.through && !p.clamp && (b.z < p.z_min || b.z > p.z_max) { return 0 }
+    if !p.through && !p.clamp && (b.z < p.z_min || b.z >= p.z_max + 1.0) { return 0 }
     let (left, right) = if a.x < b.x { (a.x, b.x) } else { (b.x, a.x) }
     let (top, bottom) = if a.y < b.y { (a.y, b.y) } else { (b.y, a.y) }
     if right == left || bottom == top { return 0 }
@@ -770,7 +770,7 @@ pub fn triangle(mut m: Mem, pal: [u32; 512], p: Pipe, a: Vert, b0: Vert, c0: Ver
     let b = b0
     let c = c0
     if !p.through && !p.clamp {
-        if (a.z < p.z_min && b.z < p.z_min && c.z < p.z_min) || (a.z > p.z_max && b.z > p.z_max && c.z > p.z_max) { return 0 }
+        if (a.z < p.z_min && b.z < p.z_min && c.z < p.z_min) || (a.z >= p.z_max + 1.0 && b.z >= p.z_max + 1.0 && c.z >= p.z_max + 1.0) { return 0 }
     }
     let (ax, ay) = (fix(a.x), fix(a.y))
     let area = (fix(b.x) - ax).to_i64() * (fix(c.y) - ay).to_i64() - (fix(b.y) - ay).to_i64() * (fix(c.x) - ax).to_i64()
@@ -836,9 +836,10 @@ pub fn triangle(mut m: Mem, pal: [u32; 512], p: Pipe, a: Vert, b0: Vert, c0: Ver
             let wa = weight(ea, dax, inv)
             let wb = weight(eb, dbx, inv)
             let wc = eightf(1.0) - wa - wb
-            let z = eightf(c.z) + eightf(a.z - c.z) * wa + eightf(b.z - c.z) * wb
+            // What is a whole number must not come out just below it.
+            let z = eightf(c.z + 0.001) + eightf(a.z - c.z) * wa + eightf(b.z - c.z) * wb
             if p.clamp { z = std.simd.f32x8.clamp(z, 0.0, 65535.0) }
-            if !p.through { on = on & (z >= eightf(p.z_min)) & (z <= eightf(p.z_max)) }
+            if !p.through { on = on & (z >= eightf(p.z_min)) & (z < eightf(p.z_max + 1.0)) }
             q.z = between(z, 65535.0)
             if !same {
                 q.c = eight(0)

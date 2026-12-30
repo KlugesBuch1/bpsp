@@ -457,8 +457,12 @@ priv fn chan(c: u32, i: u64) -> f32 { ((c >> (i.to_u32() * 8)) & 0xff).to_f32() 
 
 /// How much normal `n` faces light `k`, from 0 to 1.
 priv fn Ge.mirror(g: Ge, k: u32, n: Vec3) -> f32 {
-    let i = 0x63 + (k & 3).to_u64() * 3
-    (1.0 + dot(norm(Vec3 { x: g.f(i), y: g.f(i + 1), z: g.f(i + 2) }), n)) * 0.5
+    let light = (k & 3).to_u64()
+    let i = 0x63 + light * 3
+    let d = norm(Vec3 { x: g.f(i), y: g.f(i + 1), z: g.f(i + 2) })
+    // One with highlights counts by the direction halfway to the viewer.
+    if g.reg[0x5f + light] & 3 == 1 { d = norm(Vec3 { x: d.x + g.view[2], y: d.y + g.view[5], z: d.z + g.view[8] }) }
+    (1.0 + dot(d, n)) * 0.5
 }
 
 /// Takes a vertex to clip space, lit and with its texture coordinates in texels.
@@ -523,6 +527,16 @@ priv fn Emu.shade(e: Emu, l: Layout, r: Raw) -> Vert {
     out
 }
 
+/// `x` to the power of `y` the way the hardware works it out: with straight lines between the powers of two
+/// for both the logarithm and its inverse, which is what the bits of a float are anyway.
+@overflow(wrap)
+fn rough_pow(x: f32, y: f32) -> f32 {
+    if x <= 0.0 { return if y == 0.0 { 1.0 } else { 0.0 } }
+    let one: f32 = 1065353216.0
+    let bits = one + (x.to_bits().to_f32() - one) * y
+    if bits <= 0.0 { 0.0 } else { std.f32.from_bits(std.num.min(bits, 2139095039.0).to_u32()) }
+}
+
 @overflow(wrap)
 priv fn Emu.light(e: Emu, mut out: Vert, l: Layout, r: Raw, pos: Vec3, n: Vec3) {
     let g = e.ge.reg
@@ -556,18 +570,21 @@ priv fn Emu.light(e: Emu, mut out: Vert, l: Layout, r: Raw, pos: Vec3, n: Vec3) 
             let sd = 0x6f + k * 3
             let axis = norm(Vec3 { x: e.ge.f(sd), y: e.ge.f(sd + 1), z: e.ge.f(sd + 2) })
             let cos = dot(axis, d)
-            att = if cos >= e.ge.f(0x8b + k) { att * std.num.max(cos, 0.0).pow(e.ge.f(0x87 + k)) } else { 0.0 }
+            att = if cos >= e.ge.f(0x8b + k) { att * rough_pow(cos, e.ge.f(0x87 + k)) } else { 0.0 }
         }
-        let ndl = std.num.max(dot(n, d), 0.0)
-        let diff = if kind & 3 == 2 { if ndl > 0.0 { ndl.pow(e.ge.f(0x5b)) } else { 0.0 } } else { ndl }
+        let facing = dot(n, d)
+        let ndl = std.num.max(facing, 0.0)
+        let diff = if kind & 3 == 2 { rough_pow(ndl, e.ge.f(0x5b)) } else { ndl }
         for i in 0u64..3 {
             c[i] += (chan(g[0x8f + k * 3], i) * mats[0][i] + chan(g[0x90 + k * 3], i) * mats[1][i] * diff) * att / 255.0
         }
-        if kind & 3 == 1 && ndl > 0.0 {
-            let h = norm(Vec3 { x: d.x, y: d.y, z: d.z + 1.0 })
+        if kind & 3 == 1 && facing >= 0.0 {
+            // Halfway between the light and the viewer, who looks along the view's z axis.
+            let w = e.ge.view
+            let h = norm(Vec3 { x: d.x + w[2], y: d.y + w[5], z: d.z + w[8] })
             let ndh = dot(n, h)
             if ndh > 0.0 {
-                let p = ndh.pow(e.ge.f(0x5b))
+                let p = rough_pow(ndh, e.ge.f(0x5b))
                 for i in 0u64..3 { s[i] += chan(g[0x91 + k * 3], i) * mats[2][i] * p * att / 255.0 }
             }
         }
@@ -589,7 +606,7 @@ priv fn Emu.to_screen(e: Emu, l: Layout, mut v: Vert) -> bool {
     let y = v.y * iw * e.ge.f(0x43) + e.ge.f(0x46)
     v.x = x - (e.ge.reg[0x4c] & 0xffff).to_f32() / 16.0
     v.y = y - (e.ge.reg[0x4d] & 0xffff).to_f32() / 16.0
-    v.z = v.z * iw * e.ge.f(0x44) + e.ge.f(0x47)
+    v.z = v.z * iw * e.ge.f(0x44) + e.ge.f(0x47) + 0.5
     v.w = iw
     // The hardware's own screen has no place for the rest.
     x >= 0.0 && x < 4096.0 && y >= 0.0 && y < 4096.0

@@ -250,3 +250,12 @@ test "block transfer: a row runs into itself 64 bytes at a time" {
     e.ge_row(0x04100000, 0x04800000, 16)
     assert e.mem.r8(0x04100005) == 5
 }
+
+test "light: powers are exact at powers of two and straight lines between them" {
+    assert rough_pow(0.5, 2.0) == 0.25
+    assert rough_pow(1.0, 9.0) == 1.0
+    assert rough_pow(0.0, 0.0) == 1.0
+    assert rough_pow(-1.0, 2.0) == 0.0
+    // A true power is 0.5625.
+    assert rough_pow(0.75, 2.0) == 0.5
+}
