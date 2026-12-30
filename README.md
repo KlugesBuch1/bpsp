@@ -59,13 +59,13 @@ Processor time on one core of a 2.3 GHz Xeon server, without a window. How long 
 
 | Part | Same as a PSP | | |
 |---|--:|--:|:--|
-| Processor & vector unit | 28 of 56 | 50% | `██████████░░░░░░░░░░` |
-| Threads & waiting | 84 of 165 | 50% | `██████████░░░░░░░░░░` |
-| Graphics | 45 of 116 | 39% | `████████░░░░░░░░░░░░` |
-| Everything else | 15 of 73 | 21% | `████░░░░░░░░░░░░░░░░` |
-| **Together** | 172 of 410 | 42% | `████████░░░░░░░░░░░░` |
+| Processor & vector unit | 33 of 56 | 58% | `███████████░░░░░░░░░` |
+| Threads & waiting | 139 of 165 | 84% | `████████████████░░░░` |
+| Graphics | 68 of 116 | 58% | `███████████░░░░░░░░░` |
+| Everything else | 43 of 73 | 58% | `███████████░░░░░░░░░` |
+| **Together** | 283 of 410 | 69% | `█████████████░░░░░░░` |
 
-Two parts count on their own: the system's dialogs with 24 of 28 (saves are right in all tests but one, which was recorded without a memory stick) and the disc drive with 4 of 6 (the other two need discs that don't come with the tests).
+Four parts count on their own: the system's dialogs and saves with 24 of 28, the disc drive with 4 of 6 (the other two need discs that don't come with the tests), power with 6 of 6 and programs that load others with 11 of 13.
 
 Many of the others differ in a few lines, often about timing or rare errors.
 
