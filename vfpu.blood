@@ -68,16 +68,17 @@ priv fn tgt(c: Cpu, reg: u32, n: u32) -> [u32; 4] { prefixed(get(c, reg, n), c.v
 
 @overflow(wrap)
 priv fn put(mut c: Cpu, reg: u32, n: u32, v: [u32; 4]) {
+    for i in 0u32..n { put_lane(mut c, reg, n, i, v[i.to_u64()]) }
+}
+
+@overflow(wrap)
+priv fn put_lane(mut c: Cpu, reg: u32, n: u32, i: u32, x: u32) {
     let d = c.vc[2]
-    for i in 0u32..n {
-        if (d >> (8 + i)) & 1 == 1 { continue }
-        let x = v[i.to_u64()]
-        let y = match (d >> (i * 2)) & 3 {
-            1 => clampf(x, 0.0)
-            3 => clampf(x, -1.0)
-            _ => x
-        }
-        c.v[vidx(reg, i, n)] = y
+    if (d >> (8 + i)) & 1 == 1 { return }
+    c.v[vidx(reg, i, n)] = match (d >> (i * 2)) & 3 {
+        1 => clampf(x, 0.0)
+        3 => clampf(x, -1.0)
+        _ => x
     }
 }
 
@@ -299,7 +300,7 @@ priv fn products(mut c: Cpu, op: u32, at: u32, n: u32, sub: u32) {
         }
         6 => {
             let t = tgt(c, vt, n)
-            o[0] = bf(fb(s[0]) * fb(t[1]) - fb(s[1]) * fb(t[0]))
+            o[0] = bf(fb(s[0]) * fb(t[1]) - fb(s[1]) * fb(t[0]) + fb(s[2]) * fb(t[2]) + fb(s[3]) * fb(t[3]))
             put(mut c, vd, 1, o)
         }
         _ => c.stop = .Fault { pc: at, op }
@@ -395,7 +396,7 @@ priv fn unary(mut c: Cpu, op: u32, at: u32, n: u32) {
                     19 => approx(vcos(x), 0)
                     20 => approx(x.to_f64().exp2().to_f32(), 0)
                     21 => bf(x.to_f64().log2().to_f32())
-                    22 => approx(x.sqrt(), 0)
+                    22 => approx(if x == 0.0 { 0.0 } else { x.sqrt() }, 0)
                     23 => approx((x.to_f64().asin() / 1.5707963267948966).to_f32(), s[i])
                     24 => approx(-1.0 / x, ~s[i])
                     26 => approx(-vsin(x), ~s[i])
@@ -587,7 +588,8 @@ priv fn combine(mut c: Cpu, op: u32, at: u32, n: u32, kind: u32) {
         }
         6 | 7 => {
             let sum: f32 = 0.0
-            for i in 0..n.to_u64() { sum += fb(s[i]) }
+            // Lanes past `n` are zero unless a prefix puts a constant there.
+            for i in 0u64..4 { sum += fb(s[i]) }
             o[0] = bf(if kind == 7 { sum / n.to_f32() } else { sum })
             out = 1
         }
@@ -661,16 +663,23 @@ priv fn matrices(mut c: Cpu, op: u32, at: u32, n: u32, sub: u32) {
         5 => {
             let s = src(c, vs, n)
             let t = tgt(c, vt, n)
+            if n == 3 {
+                // The last lane comes first, and the next one already sees it if the registers are the same.
+                for i in [2u32, 1, 0] {
+                    let (j, k) = (((i + 1) % 3).to_u64(), ((i + 2) % 3).to_u64())
+                    let v = src(c, vs, n)
+                    let u = tgt(c, vt, n)
+                    put_lane(mut c, vd, n, i, bf(fb(v[j]) * fb(u[k]) - fb(v[k]) * fb(u[j]) + 0.0))
+                }
+                return
+            }
             let (x, y, z, w) = (fb(s[0]), fb(s[1]), fb(s[2]), fb(s[3]))
             let (a, b, g, d) = (fb(t[0]), fb(t[1]), fb(t[2]), fb(t[3]))
-            let o: [u32; 4] = if n == 3 {
-                [bf(y * g - z * b), bf(z * a - x * g), bf(x * b - y * a), 0]
-            } else {
-                [
-                    bf(x * d + y * g - z * b + w * a), bf(-x * g + y * d + z * a + w * b),
-                    bf(x * b - y * a + z * d + w * g), bf(-x * a - y * b - z * g + w * d),
-                ]
-            }
+            // Adding zero because the unit never answers a negative one here.
+            let o = [
+                bf(x * d + y * g - z * b + w * a + 0.0), bf(-x * g + y * d + z * a + w * b + 0.0),
+                bf(x * b - y * a + z * d + w * g + 0.0), bf(-x * a - y * b - z * g + w * d + 0.0),
+            ]
             put(mut c, vd, n, o)
         }
         7 => if (op >> 21) & 3 == 1 { // vrot
