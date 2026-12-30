@@ -229,6 +229,8 @@ pub struct Emu {
     /// Threads that run a module's start or stop function.
     pub errands: Vec<Errand> = []
     pub loads: Vec<Loading> = []
+    /// The firmware's libraries that the program loaded.
+    pub libraries: Vec<(u32, u32)> = []
     /// The program that this one wants to run in its place, and the arguments for it.
     pub next: Option<(str, Vec<u8>)> = .None
     /// Whether there is a picture since the last vertical blank.

@@ -264,3 +264,20 @@ pub fn Emu.module_ids(mut e: Emu, at: u32, size: u32, count: u32) -> u32 {
     e.mem.w32(count, e.modules.len().to_u32())
     0
 }
+
+/// `sceUtilityLoadModule` and the others: libraries of the firmware, whose calls bpsp answers itself. It only keeps
+/// track of which are loaded. The errors count from `base`: no such library, loaded already, not loaded.
+@overflow(wrap)
+pub fn Emu.library_load(mut e: Emu, id: u32, base: u32, known: bool) -> u32 {
+    if !known { return base + 1 }
+    if e.libraries.any({ l => l == (base, id) }) { return base + 2 }
+    e.libraries.push((base, id))
+    e.slowly(0, 1000)
+}
+
+@overflow(wrap)
+pub fn Emu.library_unload(mut e: Emu, id: u32, base: u32) -> u32 {
+    let n = e.libraries.len()
+    e.libraries.retain { l => l != (base, id) }
+    if e.libraries.len() == n { base + 3 } else { 0 }
+}

@@ -109,6 +109,7 @@ pub fn Mem.cstr(m: Mem, a: u32, max: u32) -> str {
 
 /// Writes `s` into a fixed field of `n` bytes, always NUL-terminated.
 pub fn Mem.put_str(mut m: Mem, a: u32, s: str, n: u32) {
+    if n == 0 { return }
     m.fill(a, 0, n)
     let b: [u8] = s
     m.write(a, b[0..std.num.min(b.len(), (n - 1).to_u64())])

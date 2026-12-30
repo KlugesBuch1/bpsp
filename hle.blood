@@ -654,19 +654,26 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         0x28e12023 => 28 // scePowerGetBatteryTemp
         0x483ce86b => 4135 // scePowerGetBatteryVolt
         0xa5da2406 => { // sceUtilityGetSystemParamInt
-            // 8 is the language, 1 English; 9 the confirm button, 1 cross.
-            e.mem.w32(a1, match a0 {
-                8 | 9 => 1
-                _ => 0
-            })
+            // Ad hoc channel, WLAN power save, date as DDMMYYYY, 24 hours, time zone, summer time, English,
+            // the cross button confirms, parental level.
+            let v: [u32; 9] = [0, 0, 2, 0, 0, 0, 1, 1, 9]
+            if a0 < 2 || a0 > 10 { return .Some(0x80110103) }
+            e.mem.w32(a1, v[(a0 - 2).to_u64()])
             0
         }
         0x34b78343 => { // sceUtilityGetSystemParamString
-            e.mem.put_str(a1, "bpsp", a2)
+            let name = "bpsp"
+            if a0 != 1 { return .Some(0x80110103) }
+            if a2.to_i32() <= name.len().to_i32() { return .Some(0x80110102) }
+            e.mem.put_str(a1, name, name.len().to_u32() + 1)
             0
         }
-        0x2a2b3de0 | 0xe49bfe92 | 0xc629af26 | 0xf7d8d092 // sceUtilityLoadModule, sceUtilityUnloadModule, sceUtilityLoadAvModule, sceUtilityUnloadAvModule
-        | 0x1579a159 | 0x64d50c56 => 0 // sceUtilityLoadNetModule, sceUtilityUnloadNetModule
+        0x2a2b3de0 => e.library_load(a0, 0x80111100, a0 >= 0x100 && a0 <= 0x601) // sceUtilityLoadModule
+        0xe49bfe92 => e.library_unload(a0, 0x80111100) // sceUtilityUnloadModule
+        0xc629af26 => e.library_load(a0, 0x80110f00, a0 < 8) // sceUtilityLoadAvModule
+        0xf7d8d092 => e.library_unload(a0, 0x80110f00) // sceUtilityUnloadAvModule
+        0x1579a159 => e.library_load(a0, 0x80110800, a0 >= 1 && a0 <= 7) // sceUtilityLoadNetModule
+        0x64d50c56 => e.library_unload(a0, 0x80110800) // sceUtilityUnloadNetModule
 
         // Dialogs.
         0x4db1e739 => e.dialog_start(.Network) // sceUtilityNetconfInitStart

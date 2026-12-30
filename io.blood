@@ -308,8 +308,7 @@ pub fn Io.make_dir(mut io: Io, path: str) -> u32 {
     if !known_device(path) { return E_NO_DEVICE }
     if path.ends_with(":/") { return E_INVAL }
     if io.is_dir(path) || io.find(path) is .Some(_) { return E_EXIST }
-    let parent = path.clone()
-    while parent.len() > 0 && !parent.ends_with("/") { parent = part(parent, 0, parent.len() - 1) }
+    let parent = part(path, 0, name_at(path))
     if !parent.ends_with(":/") { parent = part(parent, 0, parent.len() - 1) }
     if !io.is_dir(parent) { return E_NOENT }
     io.dirs.push(path)
