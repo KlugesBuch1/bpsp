@@ -220,13 +220,13 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         0xba6b92e2 => { // sceKernelSysClock2USec
             let t = e.mem.r64(a0)
             if a1 != 0 { e.mem.w32(a1, (t / 1000000).to_u32()) }
-            if a2 != 0 { e.mem.w32(a2, (t % 1000000).to_u32()) }
+            if a2 != 0 { e.mem.w32(a2, (if a1 == 0 { t } else { t % 1000000 }).to_u32()) }
             0
         }
         0xe1619d7c => { // sceKernelSysClock2USecWide
             let t = a0.to_u64() | (a1.to_u64() << 32)
             if a2 != 0 { e.mem.w32(a2, (t / 1000000).to_u32()) }
-            if a3 != 0 { e.mem.w32(a3, (t % 1000000).to_u32()) }
+            if a3 != 0 { e.mem.w32(a3, (if a2 == 0 { t } else { t % 1000000 }).to_u32()) }
             0
         }
         0x27cc57f0 => { // sceKernelLibcTime
@@ -728,12 +728,13 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         0x39af39a6 | 0x17943399 | 0xe2f91f9b | 0xf3370e61 | 0x281928a9 | 0xa9ed66b9 | 0xb3edd0ec | 0x6138194a => 0 // sceNetInit, sceNetInetInit, sceNetApctlInit, sceNetResolverInit, sceNetTerm, sceNetInetTerm, sceNetApctlTerm, sceNetResolverTerm
         0x8b7b220f | 0x410b34aa | 0x7aa671bc | 0xcda85c99 | 0x8d7284ea | 0x2fe71fe7 | 0x4a114c7c => 0xffffffff // sceNetInetSocket, sceNetInetConnect, sceNetInetSend, sceNetInetRecv, sceNetInetClose, sceNetInetSetsockopt, sceNetInetGetsockopt
         0xcfb957c6 | 0xd7763699 | 0x93440b11 => 0 // sceNetApctlConnect, sceWlanGetSwitchState, sceWlanDevIsPowerOn
+        // The clock.
         0xc41c2853 => 1000000 // sceRtcGetTickResolution
-        0x3f7ad767 => { // sceRtcGetCurrentTick
-            e.mem.w64(a0, e.epoch + e.micros())
+        0x011f03c1 => return e.wide(e.epoch + e.micros()) // sceRtcGetAccumulativeTime
+        0x3f7ad767 | 0x62685e98 | 0x203ceb0d => { // sceRtcGetCurrentTick, sceRtcGetLastAdjustedTime, sceRtcGetLastReincarnatedTime
+            e.mem.w64(a0, if nid == 0x3f7ad767 { e.epoch + e.micros() } else { e.epoch }) // sceRtcGetCurrentTick
             0
         }
-        0x011f03c1 => return e.wide(e.epoch + e.micros()) // sceRtcGetAccumulativeTime
         0x4cfa57b0 => { // sceRtcGetCurrentClock
             // The second argument is an offset in minutes.
             e.put_date(a0, e.epoch + e.micros() + a1.to_i32().to_i64().to_u64() * 60000000)
@@ -744,26 +745,27 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
             e.put_date(a0, e.epoch + e.micros())
             0
         }
+        0x34885e0d | 0x779242a2 => { // sceRtcConvertUtcToLocalTime, sceRtcConvertLocalTimeToUTC
+            e.mem.w64(a1, e.mem.r64(a0))
+            0
+        }
         0x7ed29e40 => { // sceRtcSetTick
             e.put_date(a0, e.mem.r64(a1))
             0
         }
         0x6ff40acc => { // sceRtcGetTick
-            let .Some(t) = e.date_tick(a0) else { return .Some(0x80000005) }
+            let .Some(t) = e.date_tick(a0) else { return .Some(0x800001fe) }
             e.mem.w64(a1, t)
             0
         }
-        0x34885e0d | 0x779242a2 => { // sceRtcConvertUtcToLocalTime, sceRtcConvertLocalTimeToUTC
-            e.mem.w64(a1, e.mem.r64(a0))
-            0
-        }
-        0x44f45e05 => e.tick_add(1) // sceRtcTickAddTicks
-        0x26d25a5d => e.tick_add(1) // sceRtcTickAddMicroseconds
+        0x44f45e05 | 0x26d25a5d => e.tick_add(1) // sceRtcTickAddTicks, sceRtcTickAddMicroseconds
         0xf2a4afe5 => e.tick_add(1000000) // sceRtcTickAddSeconds
         0xe6605bca => e.tick_add(60000000) // sceRtcTickAddMinutes
         0x26d7a24a => e.tick_add(3600000000) // sceRtcTickAddHours
         0xe51b4b7a => e.tick_add(86400000000) // sceRtcTickAddDays
         0xcf3a2ca8 => e.tick_add(604800000000) // sceRtcTickAddWeeks
+        0xdbf74f1b => e.tick_months(a0, a1, a2.to_i32().to_i64()) // sceRtcTickAddMonths
+        0x42842c77 => e.tick_months(a0, a1, a2.to_i32().to_i64() * 12) // sceRtcTickAddYears
         0x9ed0ae87 => { // sceRtcCompareTick
             let (x, y) = (e.mem.r64(a0), e.mem.r64(a1))
             if x < y { 0xffffffff } else if x > y { 1 } else { 0 }
@@ -771,23 +773,52 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         0x42307a17 => if leap(a0) { 1 } else { 0 } // sceRtcIsLeapYear
         0x05ef322c => if a1 < 1 || a1 > 12 { 0x80000107 } else { month_days(a0, a1) } // sceRtcGetDaysInMonth
         0x57726bc1 => ((days_before(a0, std.num.clamp(a1, 1, 12)) + a2.to_u64()) % 7).to_u32() // sceRtcGetDayOfWeek
+        0x4b1b5e82 => e.date_check(a0) // sceRtcCheckValid
         0x27c4594c => { // sceRtcGetTime_t
             let t = e.date_tick(a0) ?? 0
-            e.mem.w32(a1, (t.saturating_sub(62135596800000000) / 1000000).to_u32())
+            e.mem.w32(a1, (t.saturating_sub(UNIX) / 1000000).to_u32())
             0
         }
         0xe1c93e47 => { // sceRtcGetTime64_t
             let t = e.date_tick(a0) ?? 0
-            e.mem.w64(a1, t.saturating_sub(62135596800000000) / 1000000)
+            e.mem.w64(a1, t.saturating_sub(UNIX) / 1000000)
             0
         }
         0x3a807cc8 => { // sceRtcSetTime_t
-            e.put_date(a0, 62135596800000000 + a1.to_u64() * 1000000)
+            e.put_date(a0, UNIX + a1.to_u64() * 1000000)
             0
         }
         0x1909c99b => { // sceRtcSetTime64_t
-            e.put_date(a0, 62135596800000000 + (a2.to_u64() | (a3.to_u64() << 32)) * 1000000)
+            e.put_date(a0, UNIX + (a2.to_u64() | (a3.to_u64() << 32)) * 1000000)
             0
+        }
+        0xf006f264 => e.dos_set(a0, a1) // sceRtcSetDosTime
+        0x36075567 => e.dos_get(a0, a1) // sceRtcGetDosTime
+        0x7ace4c04 => { // sceRtcSetWin32FileTime
+            e.put_date(a0, WIN32 + (a2.to_u64() | (a3.to_u64() << 32)) / 10)
+            0
+        }
+        0xcf561893 => { // sceRtcGetWin32FileTime
+            if a1 == 0 { return .Some(0x800001fe) }
+            let t = e.date_tick(a0) ?? 0
+            e.mem.w64(a1, t.saturating_sub(WIN32) * 10)
+            if t < WIN32 { 0x800001fe } else { 0 }
+        }
+        0xc663b3b9 | 0x7de6711b => { // sceRtcFormatRFC2822, sceRtcFormatRFC2822LocalTime
+            let v = date_2822(e.mem.r64(a1), if nid == 0xc663b3b9 { a2.to_i32() } else { 0 }) // sceRtcFormatRFC2822
+            e.mem.put_str(a0, v, v.len().to_u32() + 1)
+            0
+        }
+        0x0498fb3c | 0x27f98543 => { // sceRtcFormatRFC3339, sceRtcFormatRFC3339LocalTime
+            let v = date_3339(e.mem.r64(a1), if nid == 0x0498fb3c { a2.to_i32() } else { 0 }) // sceRtcFormatRFC3339
+            e.mem.put_str(a0, v, v.len().to_u32() + 1)
+            0
+        }
+        0xdfbc5f16 | 0x28e1e988 => { // sceRtcParseDateTime, sceRtcParseRFC3339
+            let text = e.mem.cstr(a1, 64)
+            let t = parse_date(text)
+            e.mem.w64(a0, t ?? 0)
+            if t is .None { 0xffffffff } else { 0 }
         }
 
         // The disc drive.
@@ -880,66 +911,4 @@ priv fn Emu.format(e: Emu, at: u32, first: u32) -> str {
         i += 1
     }
     out
-}
-
-// Dates count microseconds from 0001-01-01 in the proleptic Gregorian calendar.
-
-pub fn leap(y: u32) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
-pub fn month_days(y: u32, m: u32) -> u32 {
-    match m {
-        2 => if leap(y) { 29 } else { 28 }
-        4 | 6 | 9 | 11 => 30
-        _ => 31
-    }
-}
-/// Days from 0001-01-01 to the first of month `m` of year `y`.
-@overflow(wrap)
-pub fn days_before(y: u32, m: u32) -> u64 {
-    let p = std.num.max(y, 1).to_u64() - 1
-    let d = p * 365 + p / 4 - p / 100 + p / 400
-    for k in 1u32..m { d += month_days(y, k).to_u64() }
-    d
-}
-
-/// Splits ticks into (year, month, day, microsecond of the day).
-@overflow(wrap)
-pub fn split_date(tick: u64) -> (u32, u32, u32, u64) {
-    let day = tick / 86400000000
-    let y = std.num.min(day / 366, 9998).to_u32() + 1
-    while y < 9999 && days_before(y + 1, 1) <= day { y += 1 }
-    let m = 1u32
-    while m < 12 && days_before(y, m + 1) <= day { m += 1 }
-    (y, m, (day - days_before(y, m)).to_u32() + 1, tick % 86400000000)
-}
-
-/// Writes a `ScePspDateTime`.
-@overflow(wrap)
-pub fn Emu.put_date(mut e: Emu, at: u32, tick: u64) {
-    let (y, m, d, us) = split_date(tick)
-    let s = (us / 1000000).to_u32()
-    e.mem.w16(at, y)
-    e.mem.w16(at + 2, m)
-    e.mem.w16(at + 4, d)
-    e.mem.w16(at + 6, s / 3600)
-    e.mem.w16(at + 8, s / 60 % 60)
-    e.mem.w16(at + 10, s % 60)
-    e.mem.w32(at + 12, (us % 1000000).to_u32())
-}
-
-@overflow(wrap)
-priv fn Emu.date_tick(e: Emu, at: u32) -> Option<u64> {
-    let (y, m, d) = (e.mem.r16(at), e.mem.r16(at + 2), e.mem.r16(at + 4))
-    if y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > month_days(y, m) { return .None }
-    let s = e.mem.r16(at + 6).to_u64() * 3600 + e.mem.r16(at + 8).to_u64() * 60 + e.mem.r16(at + 10).to_u64()
-    .Some((days_before(y, m) + d.to_u64() - 1) * 86400000000 + s * 1000000 + e.mem.r32(at + 12).to_u64())
-}
-
-/// `sceRtcTickAdd*`: destination, source, then a count of `unit` microseconds, 64-bit in $a2:$a3.
-@overflow(wrap)
-priv fn Emu.tick_add(mut e: Emu, unit: u64) -> u32 {
-    let n = e.a(2).to_u64() | (e.a(3).to_u64() << 32)
-    // Days and weeks take a 32-bit count.
-    let n = if unit >= 86400000000 { e.a(2).to_i32().to_i64().to_u64() } else { n }
-    e.mem.w64(e.a(0), e.mem.r64(e.a(1)) + n * unit)
-    0
 }

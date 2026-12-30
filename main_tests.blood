@@ -134,3 +134,15 @@ test "text is broken into lines that fit" {
     assert wrap_text("one two\n\nthree", 400) == ["one two", "", "three"]
     for l in wrap_text("many words that do not fit on a single line, andaveryveryverylongoneatthatwithoutspaces", 90) { assert text_width(l) <= 90 }
 }
+
+test "dates: text there and back, and months that are too short" {
+    let t = parse_date("2012-01-30T02:12:15.00Z") ?? 0
+    assert date_3339(t, 0) == "2012-01-30T02:12:15.00Z"
+    assert date_2822(t, 90) == "Mon, 30 Jan 2012 03:42:15 +0130"
+    assert parse_date("Mon, 30 Jan 2012 03:42:15 +0130") == .Some(t)
+    for bad in ["", "2012-02-30T02:12:15Z", "2012-01-30 02:12:15Z", "2012-01-30T02:12:15", "Mon, 30 Jam 2012 02:12:15 +0000"] { assert parse_date(bad) is .None }
+    let e = Emu.new()
+    e.mem.w64(0x08900000, t)
+    let _ = e.tick_months(0x08900008, 0x08900000, 1)
+    assert date_3339(e.mem.r64(0x08900008), 0) == "2012-02-29T02:12:15.00Z"
+}

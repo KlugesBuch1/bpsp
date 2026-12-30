@@ -1,0 +1,200 @@
+/// `sceRtc*`. Dates count microseconds from 0001-01-01 in the proleptic Gregorian calendar.
+namespace bpsp
+
+/// The beginnings of the clocks of Unix and Windows.
+pub const UNIX: u64 = 62135596800000000
+pub const WIN32: u64 = 50491123200000000
+
+pub fn leap(y: u32) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+pub fn month_days(y: u32, m: u32) -> u32 {
+    match m {
+        2 => if leap(y) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+/// Days from 0001-01-01 to the first of month `m` of year `y`.
+@overflow(wrap)
+pub fn days_before(y: u32, m: u32) -> u64 {
+    let p = std.num.max(y, 1).to_u64() - 1
+    let d = p * 365 + p / 4 - p / 100 + p / 400
+    for k in 1u32..m { d += month_days(y, k).to_u64() }
+    d
+}
+
+/// Splits ticks into (year, month, day, microsecond of the day).
+@overflow(wrap)
+pub fn split_date(tick: u64) -> (u32, u32, u32, u64) {
+    let day = tick / 86400000000
+    let y = (day / 366).to_u32() + 1
+    while days_before(y + 1, 1) <= day { y += 1 }
+    let m = 1u32
+    while m < 12 && days_before(y, m + 1) <= day { m += 1 }
+    (y, m, (day - days_before(y, m)).to_u32() + 1, tick % 86400000000)
+}
+
+/// Writes a `ScePspDateTime`.
+@overflow(wrap)
+pub fn Emu.put_date(mut e: Emu, at: u32, tick: u64) {
+    let (y, m, d, us) = split_date(tick)
+    let s = (us / 1000000).to_u32()
+    e.mem.w16(at, y)
+    e.mem.w16(at + 2, m)
+    e.mem.w16(at + 4, d)
+    e.mem.w16(at + 6, s / 3600)
+    e.mem.w16(at + 8, s / 60 % 60)
+    e.mem.w16(at + 10, s % 60)
+    e.mem.w32(at + 12, (us % 1000000).to_u32())
+}
+
+/// The ticks of a `ScePspDateTime`. Only the year has to be right, the rest may run over.
+@overflow(wrap)
+pub fn Emu.date_tick(e: Emu, at: u32) -> Option<u64> {
+    let (y, m, d) = (e.mem.r16(at), std.num.clamp(e.mem.r16(at + 2), 1, 12), e.mem.r16(at + 4))
+    if y < 1 || y > 9999 { return .None }
+    let s = e.mem.r16(at + 6).to_u64() * 3600 + e.mem.r16(at + 8).to_u64() * 60 + e.mem.r16(at + 10).to_u64()
+    .Some((days_before(y, m) + d.to_u64() - 1) * 86400000000 + s * 1000000 + e.mem.r32(at + 12).to_u64())
+}
+
+/// `sceRtcTickAdd*`: destination, source, then a count of `unit` microseconds, 64-bit in $a2:$a3.
+@overflow(wrap)
+pub fn Emu.tick_add(mut e: Emu, unit: u64) -> u32 {
+    let n = e.a(2).to_u64() | (e.a(3).to_u64() << 32)
+    // Hours, days and weeks take a 32-bit count.
+    let n = if unit >= 3600000000 { e.a(2).to_i32().to_i64().to_u64() } else { n }
+    e.mem.w64(e.a(0), e.mem.r64(e.a(1)) + n * unit)
+    0
+}
+
+/// `sceRtcTickAddMonths` and `sceRtcTickAddYears`: the day stays if the month has it. Outside the years 1 to 9999
+/// nothing happens.
+@overflow(wrap)
+pub fn Emu.tick_months(mut e: Emu, to: u32, from: u32, n: i64) -> u32 {
+    let (y, m, d, us) = split_date(e.mem.r64(from))
+    let month = y.to_i64() * 12 + m.to_i64() - 1 + n
+    if month < 12 || month >= 120000 { return 0 }
+    let (y, m) = ((month / 12).to_u32(), (month % 12).to_u32() + 1)
+    let day = days_before(y, m) + std.num.min(d, month_days(y, m)).to_u64() - 1
+    e.mem.w64(to, day * 86400000000 + us)
+    0
+}
+
+/// `sceRtcCheckValid`: which part is wrong, -1 for the year and so on.
+@overflow(wrap)
+pub fn Emu.date_check(e: Emu, at: u32) -> u32 {
+    let (y, m, d) = (e.mem.r16(at), e.mem.r16(at + 2), e.mem.r16(at + 4))
+    let wrong = if y < 1 || y > 9999 { 1u32 } else if m < 1 || m > 12 { 2 } else if d < 1 || d > month_days(y, m) { 3 }
+        else if e.mem.r16(at + 6) > 23 { 4 } else if e.mem.r16(at + 8) > 59 { 5 } else if e.mem.r16(at + 10) > 59 { 6 }
+        else if e.mem.r32(at + 12) > 999999 { 7 } else { 0 }
+    0u32 - wrong
+}
+
+/// A date as DOS packs it: seconds by two, minutes, hours, day, month, years since 1980.
+@overflow(wrap)
+pub fn Emu.dos_set(mut e: Emu, at: u32, t: u32) -> u32 {
+    let v: [u32; 6] = [1980 + (t >> 25), (t >> 21) & 15, (t >> 16) & 31, (t >> 11) & 31, (t >> 5) & 63, (t & 31) * 2]
+    for i in 0u32..6 { e.mem.w16(at + i * 2, v[i.to_u64()]) }
+    e.mem.w32(at + 12, 0)
+    0
+}
+
+@overflow(wrap)
+pub fn Emu.dos_get(mut e: Emu, at: u32, to: u32) -> u32 {
+    let year = e.mem.r16(at)
+    if year < 1980 || year > 2107 {
+        e.mem.w32(to, if year < 1980 { 0 } else { 0xff9fbf7d })
+        return 0xffffffff
+    }
+    e.mem.w32(to, ((year - 1980) << 25) | (e.mem.r16(at + 2) << 21) | (e.mem.r16(at + 4) << 16) | (e.mem.r16(at + 6) << 11) | (e.mem.r16(at + 8) << 5) | (e.mem.r16(at + 10) / 2))
+    0
+}
+
+const DAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+pub fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `minutes` from UTC as hours and minutes around `colon`.
+@overflow(wrap)
+priv fn zone(minutes: i32, colon: str) -> str {
+    let n = (if minutes < 0 { 0 - minutes } else { minutes }).to_u32()
+    "${if minutes < 0 { "-" } else { "+" }}${two(n / 60)}$colon${two(n % 60)}"
+}
+
+@overflow(wrap)
+priv fn moved(tick: u64, minutes: i32) -> u64 { tick + minutes.to_i64().to_u64() * 60000000 }
+
+/// As mails write it: Mon, 30 Jan 2012 02:12:15 +0000
+@overflow(wrap)
+pub fn date_2822(tick: u64, minutes: i32) -> str {
+    let t = moved(tick, minutes)
+    let (y, m, d, us) = split_date(t)
+    let s = (us / 1000000).to_u32()
+    "${DAYS[t / 86400000000 % 7]}, ${two(d)} ${MONTHS[(m - 1).to_u64()]} $y ${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)} ${zone(minutes, "")}"
+}
+
+/// 2012-01-30T02:12:15.00Z
+@overflow(wrap)
+pub fn date_3339(tick: u64, minutes: i32) -> str {
+    let (y, m, d, us) = split_date(moved(tick, minutes))
+    let s = (us / 1000000).to_u32()
+    let year = "000$y"
+    let end = if minutes == 0 { "Z" } else { zone(minutes, ":") }
+    "${part(year, year.len() - std.num.max(4, year.len() - 3), year.len())}-${two(m)}-${two(d)}T${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)}.${two((us % 1000000 / 10000).to_u32())}$end"
+}
+
+/// The number that is all of `s`.
+priv fn number(s: str) -> Option<u32> { if s.len() > 0 && s.len() < 9 { (try std.num.parse_u32(s)).ok() } else { .None } }
+
+/// `+01:00`, `-0130` or `Z` in minutes.
+@overflow(wrap)
+priv fn parse_zone(z: str) -> Option<i64> {
+    if z == "Z" { return .Some(0) }
+    let s = z.replace(":", "")
+    if s.len() != 5 || !(s.starts_with("+") || s.starts_with("-")) { return .None }
+    let .Some(n) = number(part(s, 1, 5)) else { return .None }
+    let m = (n / 100 * 60 + n % 100).to_i64()
+    .Some(if s.starts_with("-") { -m } else { m })
+}
+
+/// Reads both of the forms above.
+@overflow(wrap)
+pub fn parse_date(text: str) -> Option<u64> {
+    if !std.bytes.is_ascii(std.bytes.of_str(text)) { return .None }
+    let (y, m, d, time, z) = ("", "", "", "", "")
+    if text.contains(", ") {
+        let w = text.split(" ")
+        if w.len() != 6 { return .None }
+        let .Some(k) = MONTHS.find_index({ x => x == w[2] }) else { return .None }
+        y = w[3].clone()
+        m = "${k + 1}"
+        d = w[1].clone()
+        time = w[4].clone()
+        z = w[5].clone()
+    } else {
+        if text.len() < 20 || text.byte(4) != '-' || text.byte(7) != '-' || text.byte(10) != 'T' { return .None }
+        y = part(text, 0, 4)
+        m = part(text, 5, 7)
+        d = part(text, 8, 10)
+        time = part(text, 11, 19)
+        let i = 19u64
+        // A fraction of a second is left out.
+        if text.byte(i) == '.' {
+            i += 1
+            while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' { i += 1 }
+        }
+        z = part(text, i, text.len())
+    }
+    let t = time.split(":")
+    if t.len() != 3 { return .None }
+    let v: [u32; 6] = [0; 6]
+    let parts: [str; 6] = [y, m, d, t[0].clone(), t[1].clone(), t[2].clone()]
+    for i in 0u64..6 {
+        let .Some(n) = number(parts[i]) else { return .None }
+        v[i] = n
+    }
+    let .Some(off) = parse_zone(z) else { return .None }
+    if v[0] < 1 || v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > month_days(v[0], v[1]) || v[3] > 23 || v[4] > 59 || v[5] > 60 { return .None }
+    let secs = (days_before(v[0], v[1]) + v[2].to_u64() - 1) * 86400 + v[3].to_u64() * 3600 + v[4].to_u64() * 60 + v[5].to_u64()
+    .Some((secs - (off * 60).to_u64()) * 1000000)
+}
