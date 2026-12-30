@@ -12,7 +12,7 @@ pub enum LoadError {
 @overflow(wrap)
 pub fn LoadError.text(x: LoadError) -> str {
     match x {
-        .Encrypted => "This program is encrypted. bpsp runs homebrew and other unencrypted programs only."
+        .Encrypted => "This program is encrypted, and bpsp has none of Sony's keys. It runs homebrew, and games whose EBOOT.BIN is already decrypted."
         .NotAProgram => "This is not a PSP program. Open an EBOOT.PBP, ELF or PRX file."
         .Damaged { what } => "This program is damaged: $what."
         .NoMemory => "This program does not fit in the PSP's memory."
@@ -33,12 +33,22 @@ pub fn Emu.boot(mut e: Emu, path: str, data: [u8]) fails { LoadError } {
     let full = e.io.resolve(path)
     let cut = full.len()
     while cut > 0 && full.byte(cut - 1) != '/' { cut -= 1 }
-    e.io.cwd = if part(full, 0, cut).ends_with(":/") { part(full, 0, cut) } else { part(full, 0, std.num.max(cut, 1) - 1) }
+    e.io.cwd = if full.starts_with("disc0:") { "disc0:/PSP_GAME/USRDIR" } else if part(full, 0, cut).ends_with(":/") { part(full, 0, cut) } else { part(full, 0, std.num.max(cut, 1) - 1) }
     let uid = e.thread_create("root", entry, 0x20, 0x40000, 0x80000000)
     let .Some(i) = e.find(uid) else { fail LoadError.NoMemory }
     // The program's own path is its only argument.
     e.mem.put_str(0x08000200, full, 256)
     e.thread_start(i, std.num.min(full.len().to_u32() + 1, 256), 0x08000200)
+}
+
+priv fn starts_program(d: [u8]) -> bool { u32_at(d, 0) == 0x464c457f || u32_at(d, 0) == 0x50425000 }
+
+/// The program to start on the disc: EBOOT.BIN, or the copy in BOOT.BIN if only that is not encrypted.
+pub fn Emu.game_program(mut e: Emu) -> str needs { std.sys.Fs } {
+    let main = "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN"
+    let copy = "disc0:/PSP_GAME/SYSDIR/BOOT.BIN"
+    // On most discs the copy is full of zeros.
+    if !starts_program(e.io.load(main) ?? []) && starts_program(e.io.load(copy) ?? []) { copy } else { main }
 }
 
 /// Loads a module and answers its index in `modules`.
@@ -300,11 +310,17 @@ priv fn Emu.link_imports(mut e: Emu, from: u32, to: u32) {
 }
 
 @overflow(wrap)
-pub fn Emu.sys_load_module(mut e: Emu) -> u32 {
+pub fn Emu.sys_load_module(mut e: Emu) -> u32 needs { std.sys.Fs } {
     let path = e.mem.cstr(e.a(0), 1023)
-    let full = e.io.resolve(path)
-    let .Some(f) = e.io.find(full) else { return 0x80010002 }
-    let data = e.io.files[f].data.clone()
+    let .Some(data) = e.io.load(path) else { return 0x80010002 }
+    if u32_at(data, 0) == 0x5053507e {
+        // Games bring copies of the firmware's libraries, whose calls bpsp answers itself: an empty module will do.
+        let uid = e.uid()
+        let name = std.text.from_utf8_lossy(data.view_of()[10..std.num.min(data.len(), 38)])
+        e.warn("Encrypted module left out: $path")
+        e.modules.push(Module { uid, name, entry: 0, gp: 0, base: 0, size: 0 })
+        return uid
+    }
     let r = try { Option<u64>.Some(e.load_module(data)?) } catch { _ => Option<u64>.None }
     if r is .Some(m) { return e.modules[m].uid }
     e.warn("Could not load the module $path")
@@ -332,7 +348,8 @@ pub fn Emu.sys_start_module(mut e: Emu) -> Option<u32> {
 @overflow(wrap)
 pub fn Emu.sys_unload_module(mut e: Emu) -> u32 {
     let uid = e.a(0)
-    if !e.free_named(uid) { return 0x8002012e }
+    if !e.modules.any({ m => m.uid == uid }) { return 0x8002012e }
+    let _ = e.free_named(uid)
     e.modules.retain { m => m.uid != uid }
     0
 }

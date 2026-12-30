@@ -110,7 +110,7 @@ pub fn choose_file() -> str needs { User32 } {
     if !(std.os.target() is .Windows) { return "" }
     let path: Vec<u16> = Vec.filled(4096, 0)
     // Pairs of name and pattern, each ending in a zero, and another zero.
-    let filter: Vec<u16> = std.sys.utf8_to_utf16_nul("PSP programs\0*.pbp;*.elf;*.prx\0All files\0*.*\0")
+    let filter: Vec<u16> = std.sys.utf8_to_utf16_nul("PSP games and programs\0*.iso;*.cso;*.pbp;*.elf;*.prx\0All files\0*.*\0")
     let at = User32.place_of_text(mut path.items.slice_mut(0, 4096), 0, 0)
     let pattern = User32.place_of_text(mut filter.items.slice_mut(0, filter.len()), 0, 0)
     let o = OpenName {

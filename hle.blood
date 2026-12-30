@@ -4,7 +4,7 @@ namespace bpsp
 /// Runs import `index`. `.None` leaves the result registers alone.
 @inline(never)
 @overflow(wrap)
-pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> {
+pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.Fs } {
     let a0 = e.a(0)
     let a1 = e.a(1)
     let a2 = e.a(2)
@@ -442,7 +442,12 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> {
             let at = if nid == 0xcb05f8d6 { a2 } else { a1 } // sceIoGetAsyncStat
             e.io_wait_async(a0, at)
         }
-        0xb293727f | 0xa12a0514 | 0xab96437f | 0xb8a740f4 | 0x63632449 | 0xb2a628c1 | 0x6d08a871 => 0 // sceIoChangeAsyncPriority, sceIoSetAsyncCallback, sceIoSync, sceIoChstat, sceIoIoctl, sceIoAssign, sceIoUnassign
+        0xb293727f | 0xa12a0514 | 0xab96437f | 0xb8a740f4 | 0xb2a628c1 | 0x6d08a871 => 0 // sceIoChangeAsyncPriority, sceIoSetAsyncCallback, sceIoSync, sceIoChstat, sceIoAssign, sceIoUnassign
+        0x63632449 => e.io_ioctl() // sceIoIoctl
+        0xe95a012b => { // sceIoIoctlAsync
+            let r = e.io_ioctl()
+            e.io_async(a0, r.to_i32().to_i64().to_u64())
+        }
         0x54f5fb11 => e.io_devctl() // sceIoDevctl
         0xace946e8 => { // sceIoGetstat
             let p = e.mem.cstr(a0, 1023)
@@ -794,7 +799,20 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> {
             e.put_date(a0, 62135596800000000 + (a2.to_u64() | (a3.to_u64() << 32)) * 1000000)
             0
         }
-        0x46ebb729 => 0 // sceUmdCheckMedium
+
+        // The disc drive.
+        0x46ebb729 => if e.io.disc is .Some(_) { 1 } else { 0 } // sceUmdCheckMedium
+        0xc6183d47 => e.umd_switch(true) // sceUmdActivate
+        0xe83742ba => e.umd_switch(false) // sceUmdDeactivate
+        0x8ef08fce => e.umd_wait(0, false) // sceUmdWaitDriveStat
+        0x56202973 => e.umd_wait(a1, false) // sceUmdWaitDriveStatWithTimer
+        0x4a9e5e29 => e.umd_wait(a1, true) // sceUmdWaitDriveStatCB
+        0x6af9b50a => e.umd_cancel() // sceUmdCancelWaitDriveStat
+        0x6b4a146c => e.umd_state() // sceUmdGetDriveStat
+        0x20628e6f | 0x87533940 | 0xcbe9f02a => 0 // sceUmdGetErrorStat, sceUmdReplaceProhibit, sceUmdReplacePermit
+        0x340b7686 => e.umd_info() // sceUmdGetDiscInfo
+        0xaee7404d => e.umd_register() // sceUmdRegisterUMDCallBack
+        0xbd2bde07 => e.umd_unregister() // sceUmdUnRegisterUMDCallBack
         _ => {
             if e.seen.insert(nid) {
                 let lib = e.imports[index].0.clone()

@@ -5,6 +5,7 @@ namespace bpsp
 /// Tries to complete wait `w` for thread `tid` now. `.None` means it must (go on) wait.
 @overflow(wrap)
 pub fn Emu.acquire(mut e: Emu, mut w: Wait, tid: u32) -> Option<u32> {
+    if w.on is .Umd { return if e.umd_state() & w.a != 0 { .Some(0) } else { .None } }
     let kind: Kind = match w.on {
         .Sema => .Sema
         .Flag => .Flag

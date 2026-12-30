@@ -47,7 +47,7 @@ test "a program that is not one is refused" {
 test "an elf file runs and prints" {
     let e = Emu.new()
     e.boot("ms0:/PSP/GAME/a/EBOOT.PBP", hello())?
-    provide { std.Unsafe } { provide { Exec } { for _i in 0..3 { e.run_frame() } } }
+    provide { std.Unsafe } { provide { Exec, std.sys.MemFs } { for _i in 0..3 { e.run_frame() } } }
     assert e.exited && e.error == ""
     assert e.out.to_str()? == "hi" && e.io.cwd == "ms0:/PSP/GAME/a"
 }

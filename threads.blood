@@ -255,7 +255,7 @@ priv fn status_bits(t: Thread, running: bool) -> u32 {
 
 priv fn wait_type(w: Wait) -> u32 {
     match w.on {
-        .Vblank | .Audio | .Io => 4
+        .Vblank | .Audio | .Io | .Umd => 4
         .Nothing => 0
         .Sleep => 1
         .Delay => 2

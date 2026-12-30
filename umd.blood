@@ -1,0 +1,66 @@
+/// `sceUmd*`: the disc drive. Its state is a set of bits that threads wait for.
+namespace bpsp
+
+const PRESENT: u32 = 0x02
+const NOT_PRESENT: u32 = 0x01
+const INITED: u32 = 0x10
+const READY: u32 = 0x20
+/// The bits a program may wait for.
+const KNOWN: u32 = 0x3b
+const E_BAD: u32 = 0x80010016
+/// What the waits of threads name, as if the drive were a kernel object.
+const DRIVE: u32 = 1
+
+pub fn Emu.umd_state(e: Emu) -> u32 {
+    if e.io.disc is .None { NOT_PRESENT } else if e.umd_off { PRESENT | INITED } else { PRESENT | INITED | READY }
+}
+
+/// Turns the drive on or off: `sceUmdActivate`, `sceUmdDeactivate`.
+@overflow(wrap)
+pub fn Emu.umd_switch(mut e: Emu, on: bool) -> u32 {
+    let (mode, name) = (e.a(0), e.a(1))
+    if if on { mode != 1 && mode != 2 } else { mode > 18 } { return E_BAD }
+    if name == 0 || name >> 31 == 1 || e.mem.cstr(name, 16) != "disc0:" { return E_BAD }
+    e.umd_off = !on
+    let state = e.umd_state()
+    // Programs of the first SDK are told before the drive is through.
+    let told = if on && e.sdk_version == 0 && state & READY != 0 { PRESENT | READY } else { state }
+    let _ = e.notify(e.umd_callback, told)
+    e.poke(DRIVE)
+    0
+}
+
+pub fn Emu.umd_register(mut e: Emu) -> u32 {
+    if e.obj(e.a(0), .Callback) is .None { return E_BAD }
+    e.umd_callback = e.a(0)
+    0
+}
+
+pub fn Emu.umd_unregister(mut e: Emu) -> u32 {
+    let was = e.umd_callback
+    if e.a(0) != was { return E_BAD }
+    e.umd_callback = 0
+    if e.sdk_version > 0x03000000 { 0 } else { was }
+}
+
+/// Waits until the drive has one of the bits, at most `us` microseconds unless that is 0.
+@overflow(wrap)
+pub fn Emu.umd_wait(mut e: Emu, us: u32, cb: bool) -> u32 {
+    let bits = e.a(0)
+    if bits & KNOWN == 0 { return E_BAD }
+    let until = if us == 0 { NEVER } else { e.now + round_wait(us) * CLOCK_MHZ }
+    e.wait_on(Wait { on: .Umd, id: DRIVE, a: bits, until, cb })
+}
+
+pub fn Emu.umd_cancel(mut e: Emu) -> u32 {
+    let _ = e.release_all(DRIVE, E_CANCEL)
+    0
+}
+
+pub fn Emu.umd_info(mut e: Emu) -> u32 {
+    let at = e.a(0)
+    if at == 0 || at >> 31 == 1 || e.mem.r32(at) != 8 || e.io.disc is .None { return E_BAD }
+    // A game.
+    e.mem.w32(at + 4, 0x10)
+    0
+}

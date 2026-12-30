@@ -1,0 +1,194 @@
+/// Disc images: ISO files and compressed CSO files, read from the host's disk as the program asks for them.
+namespace bpsp
+
+pub const SECTOR: u64 = 2048
+/// Images are read and kept in pieces of this size, or of a CSO's blocks if they are larger.
+const PIECE: u64 = 65536
+const PIECES: u64 = 32
+
+pub struct Disc {
+    /// The image on the host.
+    pub image: str
+    /// Bytes on the disc.
+    pub size: u64
+    /// Of a CSO: where each block starts, and its size and unit.
+    index: Vec<u32> = []
+    block: u64 = 0
+    shift: u32 = 0
+    piece: u64 = PIECE
+    /// The pieces used last, the latest at the end.
+    kept: Vec<Piece> = []
+    pub files: Vec<DiscFile> = []
+    /// Lower-case paths to positions in `files`.
+    names: Map<str, u64>
+}
+
+priv struct Piece { at: u64, data: Vec<u8> }
+
+pub struct DiscFile {
+    /// Starts with disc0:/ like the program's paths.
+    pub path: str
+    pub sector: u32
+    pub size: u64
+    pub dir: bool
+    /// Microseconds since year 1.
+    pub made: u64
+}
+
+/// What is wrong with an image, for the user.
+pub struct BadDisc { pub why: str }
+
+/// Opens the image at host path `image` and reads its directories.
+@overflow(wrap)
+pub fn open_disc(image: str) -> Disc needs { std.sys.Fs } fails { std.sys.IoError, BadDisc } {
+    let len = std.sys.Fs.stat(image)?.len
+    let d = Disc { image: image.clone(), size: len, names: Map.new() }
+    let h = host_bytes(image, 0, 24)
+    h.resize_u8(24, 0)
+    let kind = u32_at(h, 0)
+    if kind == 0x4f53495a || kind == 0x00584144 || kind == 0x4f53494a { // "ZISO", "DAX\0", "JISO"
+        fail BadDisc { why: "This kind of compressed disc image is not supported. Convert it to ISO or CSO." }
+    }
+    if kind == 0x4f534943 { // "CISO"
+        let block = u32_at(h, 16).to_u64()
+        d.size = u32_at(h, 8).to_u64() | (u32_at(h, 12).to_u64() << 32)
+        if h[20] > 1 { fail BadDisc { why: "This CSO file is of a newer kind that is not supported. Convert it to ISO." } }
+        if block < 512 || block > 0x1000000 || block & (block - 1) != 0 || d.size > 0x200000000 || h[21] > 11 { fail BadDisc { why: "This CSO file is damaged." } }
+        d.block = block
+        d.shift = h[21].to_u32()
+        d.piece = std.num.max(block, PIECE)
+        let n = (d.size + block - 1) / block + 1
+        let raw = host_bytes(image, 24, n * 4)
+        if raw.len() < n * 4 { fail BadDisc { why: "This CSO file is cut short." } }
+        d.index = Vec.with_capacity(n)
+        for i in 0..n { d.index.push(u32_at(raw, i * 4)) }
+    }
+    let volume = d.bytes(16 * SECTOR, SECTOR)
+    if volume.len() < SECTOR || volume.view_of()[1..6] != b"CD001" { fail BadDisc { why: "This is not a PSP disc image." } }
+    d.read_dir("disc0:", u32_at(volume, 158), u32_at(volume, 166).to_u64(), 0)
+    d
+}
+
+/// Up to `len` bytes of the host's file at `at`; fewer where it ends or cannot be read.
+priv fn host_bytes(image: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(len)
+    try {
+        let fd = std.sys.Fs.open(image, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while b.len() < len { if std.sys.Fs.read_at(fd, at + b.len(), len - b.len(), mut b)? == 0 { break } }
+    } catch { std.sys.IoError { .. } => {} }
+    b.into_vec()
+}
+
+/// The piece starting at byte `at` of the disc; short if it cannot be read.
+@overflow(wrap)
+priv fn Disc.load(d: Disc, at: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let len = std.num.min(d.piece, d.size - at)
+    if d.block == 0 { return host_bytes(d.image, at, len) }
+    let first = at / d.block
+    let last = (at + len + d.block - 1) / d.block
+    let from = (d.index[first] & 0x7fffffff).to_u64() << d.shift
+    let to = (d.index[last] & 0x7fffffff).to_u64() << d.shift
+    let out: Vec<u8> = Vec.with_capacity(d.piece)
+    // Blocks never grow much, so more than this is damage.
+    if to < from || to - from > d.piece * 2 + 65536 { return out }
+    let raw = host_bytes(d.image, from, to - from)
+    let scratch = std.compress.deflate.InflateScratch.new()
+    for i in first..last {
+        let a = ((d.index[i] & 0x7fffffff).to_u64() << d.shift).wrapping_sub(from)
+        let b = ((d.index[i + 1] & 0x7fffffff).to_u64() << d.shift).wrapping_sub(from)
+        if a > b || b > raw.len() { break }
+        let want = std.num.min(d.block, d.size - i * d.block)
+        if d.index[i] >> 31 == 1 {
+            if b - a < want { break }
+            out.push_bytes(raw.view_of()[a..a + want])
+        } else {
+            let options = std.compress.deflate.Options { max_out: d.block, size_hint: d.block }
+            let n = try { std.compress.deflate.inflate_with_scratch_into(raw.view_of()[a..b], options, mut scratch, mut out)? } catch { _ => 0u64 }
+            if n < want { break }
+            out.truncate((i - first) * d.block + want)
+        }
+    }
+    out
+}
+
+/// Copies bytes from `at` of the disc into `out` and answers how many there were.
+@overflow(wrap)
+pub fn Disc.read(mut d: Disc, at: u64, mut out: [u8]) -> u64 needs { std.sys.Fs } {
+    let done = 0u64
+    while done < out.len() && at + done < d.size {
+        let start = (at + done) / d.piece * d.piece
+        let k = d.kept.find_index({ p => p.at == start })
+        let p = if k is .Some(i) { (try d.kept.remove(i)).ok() } else { Option<Piece>.None }
+        let p = p ?? Piece { at: start, data: d.load(start) }
+        let from = at + done - start
+        let n = std.num.min(p.data.len().saturating_sub(from), out.len() - done)
+        if n > 0 { let _ = std.slice.copy_bytes(mut out[done..done + n], p.data.view_of()[from..from + n]) }
+        if d.kept.len() >= PIECES { let _ = try d.kept.remove(0) }
+        d.kept.push(move p)
+        if n == 0 { break }
+        done += n
+    }
+    done
+}
+
+/// The same as a new vector.
+pub fn Disc.bytes(mut d: Disc, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let v: Vec<u8> = Vec.filled(len, 0)
+    let n = d.read(at, mut v.items.slice_mut(0, len))
+    v.truncate(n)
+    v
+}
+
+/// Adds what the directory at `sector` holds, and what its folders do.
+@overflow(wrap)
+priv fn Disc.read_dir(mut d: Disc, path: str, sector: u32, size: u64, depth: u64) needs { std.sys.Fs } {
+    // ISO 9660 allows eight levels. A damaged image could go in circles.
+    if depth > 16 || size > 0x1000000 || d.files.len() > 100000 { return }
+    let b = d.bytes(sector.to_u64() * SECTOR, size)
+    let at = 0u64
+    while at < b.len() {
+        let len = b[at].to_u64()
+        if len == 0 {
+            // Entries do not cross sectors.
+            at = (at / SECTOR + 1) * SECTOR
+            continue
+        }
+        if len < 34 || at + len > b.len() || 33 + b[at + 32].to_u64() > len { return }
+        let raw: [u8] = b.view_of()[at + 33..at + 33 + b[at + 32].to_u64()]
+        let name = std.text.from_utf8_lossy(raw)
+        let place = u32_at(b, at + 2)
+        let bytes = u32_at(b, at + 10).to_u64()
+        let dir = b[at + 25] & 2 != 0
+        // The folder itself and the one above.
+        if raw.len() > 1 || raw[0] > 1 {
+            // Version numbers are not part of the names programs use.
+            if name.contains(";") { name = part(name, 0, name.find(";") ?? 0) }
+            let full = "$path/$name"
+            let (y, m) = (1900 + b[at + 18].to_u32(), std.num.clamp(b[at + 19].to_u32(), 1, 12))
+            let day = days_before(y, m) + std.num.max(b[at + 20], 1).to_u64() - 1
+            let made = ((day * 24 + b[at + 21].to_u64()) * 60 + b[at + 22].to_u64()) * 60 + b[at + 23].to_u64()
+            d.names.insert(std.text.ascii_lower_str(full), d.files.len())
+            d.files.push(DiscFile { path: full.clone(), sector: place, size: bytes, dir, made: made * 1000000 })
+            if dir { d.read_dir(full, place, bytes, depth + 1) }
+        }
+        at += len
+    }
+}
+
+/// The file or folder at the resolved path `path`, or the part of the disc that names like
+/// disc0:/sce_lbn0x1c_size0x800 mean.
+pub fn Disc.find(d: Disc, path: str) -> Option<DiscFile> {
+    if d.names.lookup(std.text.ascii_lower_str(path)) is .Some(i) {
+        let f: view DiscFile = d.files[i]
+        return .Some(DiscFile { path: f.path.clone(), sector: f.sector, size: f.size, dir: f.dir, made: f.made })
+    }
+    let low = std.text.ascii_lower_str(path)
+    if !low.starts_with("disc0:/sce_lbn") { return .None }
+    let rest = part(low, 14, low.len()).replace("0x", "").split("_size")
+    if rest.len() != 2 { return .None }
+    let sector = std.num.parse_i64_radix(rest[0], 16) ?? -1
+    let size = std.num.parse_i64_radix(rest[1], 16) ?? -1
+    if sector < 0 || size < 0 || sector > 0x7fffffff { return .None }
+    .Some(DiscFile { path: path.clone(), sector: sector.to_u32(), size: size.to_u64(), dir: false, made: 0 })
+}

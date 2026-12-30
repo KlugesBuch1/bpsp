@@ -19,12 +19,19 @@ pub struct Open {
     pub flags: u32
     /// What is left to list, if this is a directory.
     pub list: Option<Vec<(str, bool, u64)>>
+    /// Where the bytes are, if they are on the disc.
+    pub span: Option<Span> = .None
     /// Result of the last asynchronous call, not yet collected.
     pub pending: Option<u64>
 }
 
+/// A part of the disc. The program counts in units of `unit` bytes.
+@derive(Copy)
+pub struct Span { pub sector: u32, pub size: u64, pub unit: u64 = 1 }
+
 pub struct Io {
     pub files: Vec<File>
+    pub disc: Option<Disc> = .None
     pub dirs: Vec<str>
     pub open: Vec<Open>
     pub cwd: str
@@ -42,6 +49,9 @@ const E_EXIST: u32 = 0x80010011
 const E_INVAL: u32 = 0x80010016
 const E_BADF: u32 = 0x80020323
 const E_NOTDIR: u32 = 0x80010014
+const E_ROFS: u32 = 0x8001001e
+/// The disc cannot be read.
+const E_DISC: u32 = 0x80010005
 
 @overflow(wrap)
 pub fn Io.new() -> Io { Io { files: [], dirs: ["ms0:/", "ms0:/PSP", "ms0:/PSP/GAME", "ms0:/PSP/SAVEDATA"], open: [], cwd: "ms0:/", next_fd: 3 } }
@@ -80,11 +90,31 @@ pub fn Io.find(io: Io, path: str) -> Option<u64> {
     .None
 }
 
+/// What the disc holds at the resolved path `path`.
+pub fn Io.on_disc(io: Io, path: str) -> Option<DiscFile> {
+    if !path.starts_with("disc0:") { return .None }
+    let .Some(d) = io.disc else { return .None }
+    d.find(path)
+}
+
+/// All bytes of a file, wherever it is.
+pub fn Io.load(mut io: Io, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path = io.resolve(path)
+    if io.find(path) is .Some(i) { return .Some(io.files[i].data.clone()) }
+    let .Some(f) = io.on_disc(path) else { return .None }
+    if f.dir || f.size > 0x10000000 { return .None }
+    let .Some(d) = std.mem.replace(mut io.disc, .None) else { return .None }
+    let v = d.bytes(f.sector.to_u64() * SECTOR, f.size)
+    io.disc = .Some(move d)
+    if v.len() < f.size { return .None }
+    .Some(move v)
+}
+
 @overflow(wrap)
 pub fn Io.is_dir(io: Io, path: str) -> bool {
     if path.ends_with(":/") { return true }
     for d in io.dirs { if same(d, path) { return true } }
-    false
+    if io.on_disc(path) is .Some(f) { f.dir } else { false }
 }
 
 /// Adds or replaces a file and the directories above it.
@@ -130,6 +160,12 @@ priv fn Io.make_dirs(mut io: Io, path: str) {
 pub fn Io.children(io: Io, dir: str) -> Vec<(str, bool, u64)> {
     let pre = if dir.ends_with("/") { dir.clone() } else { "$dir/" }
     let v: Vec<(str, bool, u64)> = []
+    if dir.starts_with("disc0:") { if io.disc is .Some(d) {
+        for f in d.files {
+            if f.path.len() > pre.len() && same(part(f.path, 0, pre.len()), pre) && !part(f.path, pre.len(), f.path.len()).contains("/") { v.push((part(f.path, pre.len(), f.path.len()), f.dir, f.size)) }
+        }
+        return v
+    } }
     if !dir.ends_with(":/") {
         v.push((".", true, 0))
         v.push(("..", true, 0))
@@ -153,9 +189,11 @@ pub fn Io.handle(io: Io, fd: u32) -> Option<u64> {
 
 @overflow(wrap)
 pub fn Io.open_file(mut io: Io, path: str, flags: u32) -> u32 {
+    if raw_unit(path) is .Some(unit) { if io.disc is .Some(d) { return io.add_open("umd:", flags, .Some(Span { sector: 0, size: d.size, unit })) } }
     let path = io.resolve(path)
     if path.starts_with("ms0:") && !plain_path(path) { return E_INVAL }
     if io.is_dir(path) { return if flags & 2 != 0 { 0x80010015 } else { E_NOENT } }
+    if io.on_disc(path) is .Some(f) { return if flags & 2 != 0 { E_ROFS } else { io.add_open(path, flags, .Some(Span { sector: f.sector, size: f.size })) } }
     let found = io.find(path)
     if found is .None {
         if flags & 0x200 == 0 { return E_NOENT }
@@ -169,10 +207,21 @@ pub fn Io.open_file(mut io: Io, path: str, flags: u32) -> u32 {
         io.files[i].data.clear()
         io.touch(i)
     } }
+    io.add_open(path, flags, .None)
+}
+
+@overflow(wrap)
+priv fn Io.add_open(mut io: Io, path: str, flags: u32, span: Option<Span>) -> u32 {
     let fd = io.next_fd
     io.next_fd += 1
-    io.open.push(Open { fd, path, at: 0, flags, list: .None, pending: .None })
+    io.open.push(Open { fd, path: path.clone(), at: 0, flags, list: .None, span, pending: .None })
     fd
+}
+
+/// umd0: and the others are the whole disc, whatever path follows. All but the first count in sectors.
+priv fn raw_unit(path: str) -> Option<u64> {
+    let p = std.text.ascii_lower_str(path)
+    if !p.starts_with("umd") || !p.contains(":") { .None } else if p.starts_with("umd0") { .Some(1) } else { .Some(SECTOR) }
 }
 
 @overflow(wrap)
@@ -252,11 +301,24 @@ pub fn Io.rename(mut io: Io, from: str, to: str) -> u32 {
 // Calls.
 
 @overflow(wrap)
-pub fn Emu.io_read(mut e: Emu, fd: u32, at: u32, n: u32) -> u32 {
+pub fn Emu.io_read(mut e: Emu, fd: u32, at: u32, n: u32) -> u32 needs { std.sys.Fs } {
     if fd <= 2 { return 0 }
     let .Some(h) = e.io.handle(fd) else { return E_BADF }
     if e.io.open[h].flags & 1 == 0 || e.io.open[h].list is .Some(_) { return E_BADF }
     if n.to_i32() < 0 { return E_INVAL }
+    if e.io.open[h].span is .Some(s) {
+        let .Some(d) = std.mem.replace(mut e.io.disc, .None) else { return E_BADF }
+        let from = std.num.min(e.io.open[h].at * s.unit, s.size)
+        // No more than there is on the disc and room in memory.
+        let len = std.num.min(std.num.min(n.to_u64() * s.unit, s.size - from), 0x02000000).to_u32()
+        let len = e.mem.bytes(at, len).len()
+        let v = d.bytes(s.sector.to_u64() * SECTOR + from, len)
+        e.io.disc = .Some(move d)
+        e.mem.write(at, v)
+        if v.len() < len { return E_DISC }
+        e.io.open[h].at += len / s.unit
+        return (len / s.unit).to_u32()
+    }
     let .Some(f) = e.io.find(e.io.open[h].path) else { return E_BADF }
     let from = std.num.min(e.io.open[h].at, e.io.files[f].data.len())
     let len = std.num.min(n.to_u64(), e.io.files[f].data.len() - from)
@@ -292,11 +354,11 @@ pub fn Emu.io_write(mut e: Emu, fd: u32, at: u32, n: u32) -> u32 {
 pub fn Emu.io_seek(mut e: Emu, fd: u32, off: i64, whence: u32) -> u64 {
     let bad = E_BADF.to_i32().to_i64().to_u64()
     let .Some(h) = e.io.handle(fd) else { return bad }
-    let .Some(f) = e.io.find(e.io.open[h].path) else { return bad }
+    let size = if e.io.open[h].span is .Some(s) { s.size / s.unit } else if e.io.find(e.io.open[h].path) is .Some(f) { e.io.files[f].data.len() } else { return bad }
     let base = match whence {
         0 => 0i64
         1 => e.io.open[h].at.to_i64()
-        2 => e.io.files[f].data.len().to_i64()
+        2 => size.to_i64()
         _ => return E_INVAL.to_i32().to_i64().to_u64()
     }
     let to = base.wrapping_add(off)
@@ -318,9 +380,21 @@ priv fn Emu.put_stat(mut e: Emu, at: u32, dir: bool, size: u64, made: u64, chang
     e.put_times(at + 16, made, changed)
 }
 
+/// The same for the disc, which can only be read. The first private word is the first sector.
+@overflow(wrap)
+priv fn Emu.put_disc_stat(mut e: Emu, at: u32, f: DiscFile) {
+    e.put_stat(at, f.dir, f.size, f.made, f.made)
+    e.mem.w32(at, if f.dir { 0x116d } else { 0x2124 })
+    e.mem.w32(at + 64, f.sector)
+}
+
 @overflow(wrap)
 pub fn Emu.io_stat(mut e: Emu, path: str, at: u32) -> u32 {
     let p = e.io.resolve(path)
+    if e.io.on_disc(p) is .Some(f) {
+        e.put_disc_stat(at, f)
+        return 0
+    }
     if e.io.is_dir(p) {
         e.put_stat(at, true, 0, OLD, OLD)
         return 0
@@ -339,10 +413,14 @@ pub fn Emu.io_next(mut e: Emu, fd: u32, at: u32) -> u32 {
     let .Some(list) = std.mem.replace(mut e.io.open[h].list, .None) else { return E_BADF }
     let item = (try list.pop()).ok()
     e.io.open[h].list = .Some(move list)
-    let .Some(it) = item else { return 0 }
+    let .Some(it) = item else {
+        e.mem.put_str(at + 88, "", 256)
+        return 0
+    }
     let (name, dir, size) = move it
     let (made, changed) = if e.io.find("${e.io.open[h].path}/$name") is .Some(f) { (e.io.files[f].made, e.io.files[f].changed) } else { (OLD, OLD) }
     e.put_stat(at, dir, size, made, changed)
+    if e.io.on_disc("${e.io.open[h].path}/$name") is .Some(f) { e.put_disc_stat(at, f) }
     e.mem.put_str(at + 88, name, 256)
     1
 }
@@ -411,5 +489,52 @@ pub fn Emu.io_devctl(mut e: Emu) -> u32 {
         }
         return 0
     }
+    if dev.starts_with("umd") || dev.starts_with("disc") {
+        let .Some(d) = e.io.disc else { return 0x80020321 }
+        let sectors = (d.size / SECTOR).to_u32()
+        match cmd {
+            0x01f20001 => { // the kind of disc: a game
+                e.mem.w32(output, 0xffffffff)
+                e.mem.w32(output + 4, 0x10)
+            }
+            0x01f20002 | 0x01f20003 => e.mem.w32(output, sectors) // last sector
+            0x01f100a3 | 0x01f100a4 | 0x01f100a5 | 0x01f100a6 | 0x01f100a8 | 0x01f100a9 => {} // seek and read ahead
+            _ => {
+                e.warn("Not implemented: sceIoDevctl $dev 0x${hex(cmd)}")
+                return 0x80020325
+            }
+        }
+        return 0
+    }
     0x80020321
+}
+
+/// `sceIoIoctl` on files of the disc.
+@overflow(wrap)
+pub fn Emu.io_ioctl(mut e: Emu) -> u32 needs { std.sys.Fs } {
+    let (fd, cmd, input, output) = (e.a(0), e.a(1), e.a(2), e.a(4))
+    let .Some(h) = e.io.handle(fd) else { return E_BADF }
+    let .Some(s) = e.io.open[h].span else { return 0 }
+    match cmd {
+        0x01020001 => { // the disc's description
+            let .Some(d) = std.mem.replace(mut e.io.disc, .None) else { return E_BADF }
+            let v = d.bytes(16 * SECTOR, SECTOR)
+            e.io.disc = .Some(move d)
+            e.mem.write(output, v)
+        }
+        0x01020003 => e.mem.w32(output, SECTOR.to_u32())
+        0x01020004 => e.mem.w32(output, e.io.open[h].at.to_u32())
+        0x01020006 => e.mem.w32(output, s.sector)
+        0x01020007 => e.mem.w64(output, s.size)
+        0x01010005 => { // seek
+            let r = e.io_seek(fd, e.mem.r64(input).to_i64(), e.mem.r32(input + 12))
+            return if r.to_i64() < 0 { r.to_u32() } else { 0 }
+        }
+        0x01030008 => return e.io_read(fd, output, e.mem.r32(input))
+        _ => {
+            e.warn("Not implemented: sceIoIoctl 0x${hex(cmd)}")
+            return 0x80020325
+        }
+    }
+    0
 }

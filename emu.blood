@@ -36,7 +36,7 @@ pub const E_COUNT: u32 = 0x800201bd
 
 /// What a thread waits for.
 @derive(Copy, Eq)
-pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io }
+pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io, Umd }
 
 @derive(Copy)
 pub struct Wait {
@@ -191,6 +191,9 @@ pub struct Emu {
     /// Microseconds from the RTC's epoch, year 1, to power-on.
     pub epoch: u64 = 63835596800000000
     pub dialog: Dialog = Dialog {}
+    pub umd_off: bool = false
+    /// The callback that hears about the disc drive.
+    pub umd_callback: u32 = 0
     pub ask: Ask = Ask {}
     /// Somebody is there to answer dialogs.
     pub interactive: bool = false
@@ -339,6 +342,9 @@ pub fn Emu.cannot_wait(e: Emu) -> u32 {
     if e.in_intr { E_CONTEXT } else if e.intr_off || e.dispatch_off { E_CAN_NOT_WAIT } else { 0 }
 }
 
+/// The kernel rounds short timeouts up.
+pub fn round_wait(us: u32) -> u64 { if us <= 3 { 25 } else if us <= 249 { 250 } else { us.to_u64() } }
+
 /// Completes `w` at once, or blocks the running thread on it.
 @overflow(wrap)
 pub fn Emu.wait_on(mut e: Emu, w: Wait) -> u32 {
@@ -348,13 +354,15 @@ pub fn Emu.wait_on(mut e: Emu, w: Wait) -> u32 {
     let now = w
     if e.acquire(mut now, e.cur) is .Some(r) {
         e.poke(w.id)
+        // Callbacks run even if there is nothing to wait for.
+        if w.cb {
+            e.cpu.r[2] = r
+            let _ = e.check_callback()
+        }
         return r
     }
     if now.timeout != 0 {
-        // The kernel rounds short timeouts up.
-        let us = e.mem.r32(now.timeout)
-        let us = if us <= 3 { 25u32 } else if us <= 249 { 250 } else { us }
-        now.until = e.now + us.to_u64() * CLOCK_MHZ
+        now.until = e.now + round_wait(e.mem.r32(now.timeout)) * CLOCK_MHZ
     }
     e.threads[me].wait = now
     e.threads[me].state = .Waiting
@@ -530,7 +538,7 @@ priv fn Emu.leave_callback(mut e: Emu) {
             e.wake(i, 0)
         }
         // Its object may have gone meanwhile.
-        if f.wait.id != 0 && f.wait.on != .ThreadEnd && !e.objs.any({ o => o.uid == f.wait.id }) { e.wake(i, E_DELETE) }
+        if f.wait.id != 0 && !(f.wait.on is .ThreadEnd | .Umd) && !e.objs.any({ o => o.uid == f.wait.id }) { e.wake(i, E_DELETE) }
         e.poke(f.wait.id)
     } else {
         // sceKernelCheckCallback runs everything that is pending.
@@ -686,7 +694,7 @@ priv fn Emu.events(mut e: Emu) {
 
 /// Runs the machine until `until` cycles, or until the program exits.
 @overflow(wrap)
-pub fn Emu.run_until(mut e: Emu, until: u64) needs { Exec } {
+pub fn Emu.run_until(mut e: Emu, until: u64) needs { Exec, std.sys.Fs } {
     while e.now < until && !e.exited {
         e.events()
         e.enter_interrupt()
@@ -719,14 +727,14 @@ pub fn Emu.run_until(mut e: Emu, until: u64) needs { Exec } {
 
 /// Runs to the next vblank.
 @overflow(wrap)
-pub fn Emu.run_frame(mut e: Emu) needs { Exec } {
+pub fn Emu.run_frame(mut e: Emu) needs { Exec, std.sys.Fs } {
     let v = e.next_vblank
     e.run_until(v)
     e.events()
 }
 
 @overflow(wrap)
-priv fn Emu.syscall(mut e: Emu, code: u32) {
+priv fn Emu.syscall(mut e: Emu, code: u32) needs { std.sys.Fs } {
     match code {
         SYS_THREAD_RET => {
             let me = e.me()
