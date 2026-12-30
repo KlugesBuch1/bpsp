@@ -181,3 +181,19 @@ test "io: renaming a folder takes its files along and deleting refuses folders a
     let _ = io.close(fd)
     assert io.remove("ms0:/y/a.txt") == 0
 }
+
+test "power: the clock comes in steps and callbacks have 16 places" {
+    let e = Emu.new()
+    assert e.clock_cpu(166) == 0
+    assert e.clocks.cpu.to_u32() == 165
+    assert e.clock_all(333, 333, 166) == 0
+    assert e.clocks.cpu == 333.0
+    let cb = e.add(Obj { uid: 0, kind: .Callback, name: "", attr: 0 })
+    assert e.power_register(0xffffffff, cb) == 0
+    assert e.power_register(0, cb) == 0x80000020
+    assert e.power_unregister(0) == 0
+    assert e.power_unregister(0) == 0x80000025
+    assert e.volatile_lock(0, 0, 0, false) == 0
+    assert e.volatile_lock(0, 0, 0, false) == 0x802b0200
+    assert e.volatile_unlock(0) == 0
+}

@@ -279,7 +279,7 @@ priv fn status_bits(t: Thread, running: bool) -> u32 {
 
 priv fn wait_type(w: Wait) -> u32 {
     match w.on {
-        .Vblank | .Audio | .Io | .Umd | .Tls | .Pad | .Async => 4
+        .Vblank | .Audio | .Io | .Umd | .Tls | .Pad | .Async | .Volatile => 4
         .Nothing => 0
         .Sleep => 1
         .Delay => 2
@@ -329,6 +329,7 @@ pub fn Emu.sys_thread_run_status(mut e: Emu) -> u32 {
 @overflow(wrap)
 pub fn Emu.sys_id_list(mut e: Emu) -> u32 {
     let (ty, at, room, count) = (e.a(0), e.a(1), e.a(2), e.a(3))
+    if room.to_i32() < 0 { return E_ILLEGAL_ADDR }
     let ids: Vec<u32> = []
     if ty == 0 || (ty > 14 && ty < 64) { return 0x800201bb }
     if ty == 1 || ty >= 64 {
@@ -400,8 +401,8 @@ pub fn Emu.callback_refer(mut e: Emu) -> u32 {
 @overflow(wrap)
 pub fn Emu.alarm_set(mut e: Emu, us: u64, func: u32, arg: u32) -> u32 {
     if !e.mem.ok(func) { return E_ILLEGAL_ADDR }
-    e.spend(30)
     let fire = if us > 0xffffffffffff { NEVER } else { e.now + timer_us(us) * CLOCK_MHZ }
+    e.spend(38)
     e.add(Obj { uid: 0, kind: .Alarm, name: "", attr: 0, addr: func, owner: arg, when: e.micros().wrapping_add(us), fire })
 }
 

@@ -1,0 +1,89 @@
+/// `scePower*`: clocks, the battery and who wants to hear of it, and the lock of the volatile memory.
+namespace bpsp
+
+const E_WRONG_MODE: u32 = 0x80000107
+const E_SLOT: u32 = 0x80000102
+/// The object that threads wait for that want the volatile memory; no other has this number.
+const VOLATILE: u32 = 0x50000000
+
+/// What the callback learns: plugged in, a full battery.
+const POWER_STATE: u32 = 0x1000 | 0x80 | 100
+
+/// The clocks the program set, in MHz. They change what it is told and not how fast it runs.
+@derive(Copy)
+pub struct Clocks { pub pll: f32 = 222.0, pub cpu: f32 = 222.0, pub bus: f32 = 111.0 }
+
+/// The CPU's clock is a fraction of the PLL's, in steps of a 511th.
+priv fn divided(mhz: u32, pll: f32) -> f32 {
+    let step = (mhz.to_f64() * 511.0 / pll.to_f64()).floor().to_f32()
+    pll * std.num.min(step, 511.0) / 511.0
+}
+
+pub fn Emu.clock_cpu(mut e: Emu, mhz: u32) -> u32 {
+    if mhz == 0 || mhz > 222 { return E_VALUE }
+    e.clocks.cpu = divided(mhz, e.clocks.pll)
+    0
+}
+
+pub fn Emu.clock_bus(mut e: Emu, mhz: u32) -> u32 {
+    if mhz == 0 || mhz > 111 { return E_VALUE }
+    // The bus runs at half the PLL whatever a program asks for.
+    e.clocks.bus = e.clocks.pll / 2.0
+    0
+}
+
+pub fn Emu.clock_all(mut e: Emu, pll: u32, cpu: u32, bus: u32) -> u32 {
+    if pll < 19 || pll > 333 || cpu == 0 || cpu > 333 || bus == 0 || bus > 166 { return E_VALUE }
+    let p: f32 = if pll <= 190 { 190.28572 } else if pll <= 222 { 222.0 } else if pll <= 266 { 266.4 } else { 333.0 }
+    e.clocks = Clocks { pll: p, cpu: divided(cpu, p), bus: p / 2.0 }
+    0
+}
+
+/// `scePowerRegisterCallback`: into the first free slot for -1.
+pub fn Emu.power_register(mut e: Emu, slot: u32, cb: u32) -> u32 {
+    if slot != 0xffffffff && slot >= 32 { return E_SLOT }
+    if slot != 0xffffffff && slot >= 16 { return 0x80000023 }
+    if e.obj(cb, .Callback) is .None { return 0x80000100 }
+    let k = if slot != 0xffffffff { slot.to_u64() } else {
+        let .Some(free) = e.power_cbs.find_index({ c => c == 0 }) else { return 0x80000022 }
+        free
+    }
+    if e.power_cbs[k] != 0 { return 0x80000020 }
+    e.power_cbs[k] = cb
+    let _ = e.notify(cb, POWER_STATE)
+    if slot == 0xffffffff { k.to_u32() } else { 0 }
+}
+
+pub fn Emu.power_unregister(mut e: Emu, slot: u32) -> u32 {
+    if slot >= 32 { return E_SLOT }
+    if slot >= 16 { return 0x80000023 }
+    if e.power_cbs[slot.to_u64()] == 0 { return 0x80000025 }
+    e.power_cbs[slot.to_u64()] = 0
+    0
+}
+
+/// `sceKernelVolatileMemLock` and `sceKernelVolatileMemTryLock`: 4 MB that one part of the program can have.
+pub fn Emu.volatile_lock(mut e: Emu, mode: u32, at: u32, size: u32, wait: bool) -> u32 {
+    if mode != 0 { return E_WRONG_MODE }
+    let no = if wait { e.cannot_wait() } else { 0 }
+    if no == 0 && e.volatile_held && !wait { return 0x802b0200 }
+    if at != 0 { e.mem.w32(at, 0x08400000) }
+    if size != 0 { e.mem.w32(size, 0x00400000) }
+    if no != 0 { return no }
+    if e.volatile_held { return e.wait_on(Wait { on: .Volatile, id: VOLATILE }) }
+    e.volatile_held = true
+    0
+}
+
+pub fn Emu.volatile_unlock(mut e: Emu, mode: u32) -> u32 {
+    if mode != 0 { return E_WRONG_MODE }
+    if !e.volatile_held { return 0x800201ae }
+    e.volatile_held = false
+    for i in e.waiters(VOLATILE) {
+        // Straight to the first who waits.
+        e.volatile_held = true
+        e.wake(i, 0)
+        break
+    }
+    0
+}

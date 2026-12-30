@@ -302,12 +302,11 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
             e.print(s)
             0
         }
-        0x3e0271d3 | 0xa14f40b2 | 0x23c31ffe | 0xfa97a599 => { // sceKernelVolatileMemLock, sceKernelVolatileMemTryLock, scePowerVolatileMemLock, scePowerVolatileMemTryLock
-            if a1 != 0 { e.mem.w32(a1, 0x08400000) }
-            if a2 != 0 { e.mem.w32(a2, 0x00400000) }
-            0
-        }
-        0xa569e425 | 0xb3edd801 | 0xeadb1bd7 | 0x3aee7261 | 0x090ccb3f => 0 // sceKernelVolatileMemUnlock, scePowerVolatileMemUnlock, sceKernelPowerLock, sceKernelPowerUnlock, sceKernelPowerTick
+        0x3e0271d3 | 0x23c31ffe => e.volatile_lock(a0, a1, a2, true) // sceKernelVolatileMemLock, scePowerVolatileMemLock
+        0xa14f40b2 | 0xfa97a599 => e.volatile_lock(a0, a1, a2, false) // sceKernelVolatileMemTryLock, scePowerVolatileMemTryLock
+        0xa569e425 | 0xb3edd801 => e.volatile_unlock(a0) // sceKernelVolatileMemUnlock, scePowerVolatileMemUnlock
+        0xeadb1bd7 | 0x3aee7261 => if a0 == 0 { 0 } else { 0x80000107 } // sceKernelPowerLock, sceKernelPowerUnlock
+        0x090ccb3f => 0 // sceKernelPowerTick
         0xa089eca4 | 0x10f3bb61 => { // sceKernelMemset, memset
             e.mem.fill(a0, a1.to_u8(), a2)
             a0
@@ -618,19 +617,18 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         0x647cef33 => e.audio_rest(8) // sceAudioOutput2GetRestSample
 
         // Power, utilities, registry-like settings.
-        0x737486f2 | 0x843fbf43 | 0xb8d7b3fb | 0x04b7766e // scePowerSetClockFrequency, scePowerSetCpuClockFrequency, scePowerSetBusClockFrequency, scePowerRegisterCallback
-        | 0xdfa8baf8 | 0xdb9d28dd | 0xd6d016ef | 0xca3d34c1 | 0xefd3c963 | 0x78a1a796 => 0 // scePowerUnregisterCallback, scePowerUnregitserCallback, scePowerLock, scePowerUnlock, scePowerTick, scePowerIsSuspendRequired
-        0xfee03a2f | 0xfdb5bfe9 => CLOCK_MHZ.to_u32() // scePowerGetCpuClockFrequency, scePowerGetCpuClockFrequencyInt
-        0x478fe6f5 | 0xbd681969 => 111 // scePowerGetBusClockFrequency, scePowerGetBusClockFrequencyInt
-        0x34f9c463 => 222 // scePowerGetPllClockFrequencyInt
-        0xb1a52c83 => { // scePowerGetCpuClockFrequencyFloat
-            e.cpu.f[0] = 0x435e0000
-            return .None
-        }
-        0x9badb3eb => { // scePowerGetBusClockFrequencyFloat
-            e.cpu.f[0] = 0x42de0000
-            return .None
-        }
+        0x737486f2 | 0xebd177d6 => e.clock_all(a0, a1, a2) // scePowerSetClockFrequency, scePowerSetClockFrequency350
+        0x843fbf43 => e.clock_cpu(a0) // scePowerSetCpuClockFrequency
+        0xb8d7b3fb => e.clock_bus(a0) // scePowerSetBusClockFrequency
+        0x04b7766e => e.power_register(a0, a1) // scePowerRegisterCallback
+        0xdfa8baf8 | 0xdb9d28dd => e.power_unregister(a0) // scePowerUnregisterCallback, scePowerUnregitserCallback
+        0xd6d016ef | 0xca3d34c1 | 0xefd3c963 | 0x78a1a796 => 0 // scePowerLock, scePowerUnlock, scePowerTick, scePowerIsSuspendRequired
+        0xfee03a2f | 0xfdb5bfe9 => e.clocks.cpu.to_u32() // scePowerGetCpuClockFrequency, scePowerGetCpuClockFrequencyInt
+        0x478fe6f5 | 0xbd681969 => e.clocks.bus.to_u32() // scePowerGetBusClockFrequency, scePowerGetBusClockFrequencyInt
+        0x34f9c463 => e.clocks.pll.to_u32() // scePowerGetPllClockFrequencyInt
+        0xb1a52c83 => return e.float(e.clocks.cpu) // scePowerGetCpuClockFrequencyFloat
+        0x9badb3eb => return e.float(e.clocks.bus) // scePowerGetBusClockFrequencyFloat
+        0xea382a27 => return e.float(e.clocks.pll) // scePowerGetPllClockFrequencyFloat
         0x87440f5e | 0x0afd0d8b => 1 // scePowerIsPowerOnline, scePowerIsBatteryExist
         0x1e490401 | 0xb4432bc8 | 0xd3075926 => 0 // scePowerIsBatteryCharging, scePowerGetBatteryChargingStatus, scePowerIsLowBattery
         0x2085d15d => 100 // scePowerGetBatteryLifePercent
@@ -799,6 +797,12 @@ priv fn Emu.wide(mut e: Emu, v: u64) -> Option<u32> {
 
 @overflow(wrap)
 priv fn Emu.unix_micros(e: Emu) -> u64 { e.epoch + e.micros() - 62135596800000000 }
+
+/// Answers with a floating point number.
+priv fn Emu.float(mut e: Emu, x: f32) -> Option<u32> {
+    e.cpu.f[0] = x.to_bits()
+    .None
+}
 
 /// A small `printf`: %d %i %u %x %X %p %s %c %%, with widths and zero padding.
 @overflow(wrap)
