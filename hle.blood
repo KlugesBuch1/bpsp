@@ -107,6 +107,13 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         0xc1734599 => e.lw_refer(e.mem.r32(a0 + 16)) // sceKernelReferLwMutexStatus
         0x4c145944 => e.lw_refer(a0) // sceKernelReferLwMutexStatusByID
 
+        0x8daff657 => e.tls_create() // sceKernelCreateTlspl
+        0x32bf938e => e.tls_delete() // sceKernelDeleteTlspl
+        0x4a719fb2 => e.tls_free() // sceKernelFreeTlspl
+        0x721067f3 => e.tls_refer() // sceKernelReferTlsplStatus
+        0xfa835cde => e.tls_address() // sceKernelGetTlsAddr
+        0x65f54ffb => e.tls_allocate() // _sceKernelAllocateTlspl
+
         // Mailboxes, message pipes, pools.
         0x8125221d => e.mbx_create() // sceKernelCreateMbx
         0x86255ada => e.delete(a0, .Mbx) // sceKernelDeleteMbx
@@ -156,6 +163,8 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         0x2a3d44ff => if e.obj(a0, .Callback) is .Some(k) { e.objs[k].count } else { unknown(.Callback) } // sceKernelGetCallbackCount
         0x730ed8bc => e.callback_refer() // sceKernelReferCallbackStatus
         0x349d6d6c => { // sceKernelCheckCallback
+            // Not from a callback.
+            if e.in_intr || !e.threads[e.me()].frames.is_empty() { return .Some(E_CONTEXT) }
             // The answer has to be in place before the callback saves the registers.
             e.cpu.r[2] = 1
             if e.check_callback() { return .None }
@@ -171,7 +180,7 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         0xd0aeee87 => e.vtimer_run(false) // sceKernelStopVTimer
         0xd8b299ae => e.vtimer_handler(if a1 == 0 { NEVER } else { e.mem.r64(a1) }, a2, a3) // sceKernelSetVTimerHandler
         0x53b00e9a => e.vtimer_handler(e.a(2).to_u64() | (a3.to_u64() << 32), t0, t1) // sceKernelSetVTimerHandlerWide
-        0xd2d615ef => e.vtimer_handler(NEVER, 0, 0) // sceKernelCancelVTimerHandler
+        0xd2d615ef => e.vtimer_cancel() // sceKernelCancelVTimerHandler
         0x5f32beaa => e.vtimer_refer() // sceKernelReferVTimerStatus
         0x034a921f | 0xb3a59970 => { // sceKernelGetVTimerTime, sceKernelGetVTimerBase
             let .Some(k) = e.obj(a0, .VTimer) else { return .Some(unknown(.VTimer)) }

@@ -19,6 +19,8 @@ pub fn Emu.thread_create(mut e: Emu, name: str, entry: u32, prio: u32, stack: u3
         gp: e.cpu.r[28], state: .Dormant, suspended: false, wait: Wait {}, order: e.order, wakeups: 0,
         exit: E_DORMANT, cpu: Cpu.new(), frames: [], ran: 0, preempted: 0, released: 0,
     })
+    // Most of the time goes into filling the stack.
+    e.spend(170 + (size / 256).to_u64())
     uid
 }
 
@@ -60,6 +62,7 @@ priv fn Emu.target(e: Emu, uid: u32) -> Option<u64> { if uid == 0 { e.find(e.cur
 
 @overflow(wrap)
 pub fn Emu.sys_thread_create(mut e: Emu) -> u32 {
+    if e.in_intr { return E_CONTEXT }
     if e.a(0) == 0 { return 0x80020001 }
     let name = e.name_arg(e.a(0))
     e.thread_create(name, e.a(1), e.a(2), e.a(3), e.a(4))
@@ -67,11 +70,19 @@ pub fn Emu.sys_thread_create(mut e: Emu) -> u32 {
 
 @overflow(wrap)
 pub fn Emu.sys_thread_start(mut e: Emu) -> u32 {
+    if e.in_intr { return E_CONTEXT }
     if e.a(0) == 0 { return E_THID }
     if e.a(1).to_i32() < 0 || (e.a(2) != 0 && !e.mem.ok(e.a(2))) { return E_ILLEGAL_ADDR }
     let .Some(i) = e.find(e.a(0)) else { return E_UNKNOWN_THID }
     if e.threads[i].state != .Dormant { return E_NOT_DORMANT }
     e.thread_start(i, e.a(1), e.a(2))
+    e.spend(12)
+    // A more urgent thread runs at once, even before others that are ready or while dispatching is off.
+    if e.cur != 0 && !e.in_intr && !e.intr_off && e.threads[i].prio < e.threads[e.me()].prio {
+        e.spend(12)
+        e.cpu.r[2] = 0
+        e.switch_to(i)
+    }
     0
 }
 
@@ -82,27 +93,34 @@ pub fn exit_code(v: u32) -> u32 { if v.to_i32() < 0 { 0x800200d2 } else { v } }
 pub fn Emu.sys_thread_exit(mut e: Emu, delete: bool) {
     let me = e.me()
     let s = exit_code(e.a(0))
+    e.spend(14)
     e.end_thread(me, s, s)
     if delete { e.drop_thread(me) }
 }
 
 @overflow(wrap)
 pub fn Emu.sys_thread_terminate(mut e: Emu, delete: bool) -> u32 {
+    if e.in_intr { return E_CONTEXT }
     let uid = e.a(0)
     if uid == 0 || uid == e.cur { return E_THID }
     let .Some(i) = e.find(uid) else { return E_UNKNOWN_THID }
     if e.threads[i].state == .Dormant && !delete { return E_DORMANT }
     if e.threads[i].state != .Dormant { e.end_thread(i, E_TERMINATED, E_TERMINATED) }
     if delete { e.drop_thread(i) }
+    // Whoever waited for its end is ready, but nothing hands over the CPU.
+    e.hold = true
+    e.spend(12)
     0
 }
 
 @overflow(wrap)
 pub fn Emu.sys_thread_delete(mut e: Emu) -> u32 {
+    if e.in_intr { return E_CONTEXT }
     if e.a(0) == 0 || e.a(0) == e.cur { return E_NOT_DORMANT }
     let .Some(i) = e.find(e.a(0)) else { return E_UNKNOWN_THID }
     if e.threads[i].state != .Dormant { return E_NOT_DORMANT }
     e.drop_thread(i)
+    e.spend(55)
     0
 }
 
@@ -113,7 +131,7 @@ pub fn Emu.sys_thread_wait_end(mut e: Emu, cb: bool) -> u32 {
     let .Some(i) = e.find(id) else { return E_UNKNOWN_THID }
     let no = e.cannot_wait()
     if no != 0 { return no }
-    if e.threads[i].state == .Dormant { return e.threads[i].exit }
+    if e.threads[i].state == .Dormant { return e.answer(e.threads[i].exit, cb) }
     e.wait_on(Wait { on: .ThreadEnd, id, timeout: e.a(1), cb })
 }
 
@@ -124,7 +142,7 @@ pub fn Emu.sys_thread_sleep(mut e: Emu, cb: bool) -> u32 {
     let me = e.me()
     if e.threads[me].wakeups > 0 {
         e.threads[me].wakeups -= 1
-        return 0
+        return e.answer(0, cb)
     }
     e.wait_on(Wait { on: .Sleep, cb })
 }
@@ -176,10 +194,13 @@ pub fn Emu.sys_thread_release(mut e: Emu) -> u32 {
     0
 }
 
-/// `sceKernelDelayThread`: at least 200 us, as on the hardware.
+/// `sceKernelDelayThread`: at least 205 us unless it is 0, as on the hardware.
 @overflow(wrap)
 pub fn Emu.sys_delay(mut e: Emu, us: u64, cb: bool) -> u32 {
-    let us = if us < 200 { 210 } else if us > 0x8000000000000000 { 0x8000000000000 } else { us + 10 }
+    let no = e.cannot_wait()
+    if no != 0 { return no }
+    if us == 0 && e.is_hasty(0) { return e.answer(0, cb) }
+    let us = std.num.clamp(us, 205, 0x8000000000000) + 22
     e.sleep_for(.Delay, us * CLOCK_MHZ, cb)
 }
 
@@ -255,7 +276,7 @@ priv fn status_bits(t: Thread, running: bool) -> u32 {
 
 priv fn wait_type(w: Wait) -> u32 {
     match w.on {
-        .Vblank | .Audio | .Io | .Umd => 4
+        .Vblank | .Audio | .Io | .Umd | .Tls => 4
         .Nothing => 0
         .Sleep => 1
         .Delay => 2
@@ -376,16 +397,16 @@ pub fn Emu.callback_refer(mut e: Emu) -> u32 {
 @overflow(wrap)
 pub fn Emu.alarm_set(mut e: Emu, us: u64, func: u32, arg: u32) -> u32 {
     if !e.mem.ok(func) { return E_ILLEGAL_ADDR }
-    // The interrupt arrives a little late.
-    let when = e.now + (us + 30) * CLOCK_MHZ
-    e.add(Obj { uid: 0, kind: .Alarm, name: "", attr: 0, addr: func, owner: arg, when })
+    e.spend(30)
+    let fire = if us > 0xffffffffffff { NEVER } else { e.now + timer_us(us) * CLOCK_MHZ }
+    e.add(Obj { uid: 0, kind: .Alarm, name: "", attr: 0, addr: func, owner: arg, when: e.micros().wrapping_add(us), fire })
 }
 
 @overflow(wrap)
 pub fn Emu.alarm_refer(mut e: Emu) -> u32 {
     let .Some(k) = e.obj(e.a(0), .Alarm) else { return unknown(.Alarm) }
     let at = e.a(1)
-    let when = e.objs[k].when / CLOCK_MHZ
+    let when = e.objs[k].when
     let w: [u32; 5] = [20, when.to_u32(), (when >> 32).to_u32(), e.objs[k].addr, e.objs[k].owner]
     let size = e.mem.r32(at)
     for i in 0u32..5 { if i * 4 < size { e.mem.w32(at + i * 4, w[i.to_u64()]) } }
@@ -412,15 +433,18 @@ pub fn Emu.vtimer_run(mut e: Emu, on: bool) -> u32 {
         e.objs[k].count = 0
         e.objs[k].base = 0
     }
+    e.arm(k)
     was
 }
 
 /// Sets a timer's time, answering what it was.
 @overflow(wrap)
 pub fn Emu.vtimer_set(mut e: Emu, k: u64, t: u64) -> u64 {
+    if e.in_intr { return NEVER }
     let was = e.vtimer_now(k)
     e.objs[k].past = t
     if e.objs[k].count == 1 { e.objs[k].base = e.micros() }
+    e.arm(k)
     was
 }
 
@@ -433,7 +457,16 @@ pub fn Emu.vtimer_handler(mut e: Emu, when: u64, func: u32, arg: u32) -> u32 {
         e.objs[k].owner = arg
         e.objs[k].when = when
     }
+    e.arm(k)
     0
+}
+
+pub fn Emu.vtimer_cancel(mut e: Emu) -> u32 {
+    if e.in_intr {
+        if e.a(0) == 0 { return unknown(.VTimer) }
+        if e.a(0) == e.intr_uid { return 0x800201bf }
+    }
+    e.vtimer_handler(NEVER, 0, 0)
 }
 
 @overflow(wrap)

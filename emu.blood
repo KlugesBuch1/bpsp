@@ -36,7 +36,7 @@ pub const E_COUNT: u32 = 0x800201bd
 
 /// What a thread waits for.
 @derive(Copy, Eq)
-pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io, Umd }
+pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io, Umd, Tls }
 
 @derive(Copy)
 pub struct Wait {
@@ -115,8 +115,10 @@ pub struct Obj {
     pub size: u32 = 0
     /// Callback: last notification's argument.
     pub arg: u32 = 0
-    /// Alarm, VTimer: when it fires, in cycles or in timer microseconds.
+    /// Alarm, VTimer: when it is meant to go off, in microseconds, of the timer's own time for a VTimer.
     pub when: u64 = NEVER
+    /// Alarm, VTimer: when it does, in cycles.
+    pub fire: u64 = NEVER
     /// VTimer: system time it started at, and time counted before that.
     pub base: u64 = 0
     pub past: u64 = 0
@@ -133,6 +135,7 @@ pub struct Interrupt {
     pub a0: u32
     pub a1: u32
     pub a2: u32
+    pub a3: u32 = 0
     pub gp: u32
     /// The alarm or timer to rearm with what the handler returns, 0 for none.
     pub uid: u32
@@ -157,6 +160,8 @@ pub struct Emu {
     pub now: u64 = 0
     pub vblanks: u32 = 0
     pub next_vblank: u64 = 3703626
+    /// The thread that ran last.
+    pub last: u32 = 0
     /// The running thread, 0 when idle.
     pub cur: u32 = 0
     pub threads: Vec<Thread> = []
@@ -169,6 +174,10 @@ pub struct Emu {
     pub exports: Vec<(u32, u32)> = []
     pub next_uid: u32 = 0x100
     pub order: i64 = 0
+    /// Threads that a call woke have to wait until the running one gives way.
+    pub hold: bool = false
+    /// Waits in a row that were over before another thread could run.
+    pub hasty: u32 = 0
     pub intr_off: bool = false
     pub dispatch_off: bool = false
     pub in_intr: bool = false
@@ -297,6 +306,8 @@ pub fn Emu.to_back(mut e: Emu, i: u64) {
 pub fn Emu.resched(mut e: Emu) {
     if e.in_intr || e.exited { return }
     if (e.dispatch_off || e.intr_off) && e.cur != 0 { return }
+    if e.hold && e.cur != 0 && e.threads[e.me()].state == .Ready { return }
+    e.hold = false
     let best: Option<u64> = .None
     for i in 0..e.threads.len() {
         let t: view Thread = e.threads[i]
@@ -322,8 +333,24 @@ pub fn Emu.resched(mut e: Emu) {
         // It only runs a callback, then waits on.
         if e.callback_for(e.threads[b].uid) is .Some(k) { e.enter_callback(b, k) }
     }
-    e.cur = e.threads[b].uid
-    e.cpu = e.threads[b].cpu
+    e.run_thread(b)
+}
+
+/// Gives the CPU to thread `i`.
+priv fn Emu.run_thread(mut e: Emu, i: u64) {
+    if e.last != e.threads[i].uid { e.spend(SWITCH_US) }
+    e.last = e.threads[i].uid
+    e.hasty = 0
+    e.cur = e.threads[i].uid
+    e.cpu = e.threads[i].cpu
+}
+
+/// Runs thread `i` instead of the current one, which has to be less urgent, even if others are ready.
+@overflow(wrap)
+pub fn Emu.switch_to(mut e: Emu, i: u64) {
+    if e.cur != 0 { e.threads[e.me()].preempted += 1 }
+    e.unload()
+    e.run_thread(i)
 }
 
 /// Puts the running thread aside; `resched` picks the next.
@@ -342,8 +369,48 @@ pub fn Emu.cannot_wait(e: Emu) -> u32 {
     if e.in_intr { E_CONTEXT } else if e.intr_off || e.dispatch_off { E_CAN_NOT_WAIT } else { 0 }
 }
 
-/// The kernel rounds short timeouts up.
-pub fn round_wait(us: u32) -> u64 { if us <= 3 { 25 } else if us <= 249 { 250 } else { us.to_u64() } }
+/// How long a timeout really takes: the kernel's timer needs some time, and more to wake the thread.
+pub fn round_wait(us: u32) -> u64 { std.num.max(us.to_u64(), 205) + 27 }
+/// Timeouts up to this are over before the thread is even put aside.
+pub const HASTY_US: u32 = 2
+/// Not always, though, or a thread that does nothing else would lock out all others.
+const HASTY_MAX: u32 = 8
+/// Changing threads.
+const SWITCH_US: u64 = 8
+
+/// Whether a wait of `us` is over at once.
+@overflow(wrap)
+pub fn Emu.is_hasty(mut e: Emu, us: u32) -> bool {
+    if us > HASTY_US || e.hasty >= HASTY_MAX { return false }
+    e.hasty += 1
+    e.spend(4)
+    true
+}
+
+/// Counts `us` microseconds of work in the kernel.
+@overflow(wrap)
+pub fn Emu.spend(mut e: Emu, us: u64) { e.now += us * CLOCK_MHZ }
+
+/// Answers `r`, and first runs a callback that is pending if `cb`.
+pub fn Emu.answer(mut e: Emu, r: u32, cb: bool) -> u32 {
+    if cb {
+        // The answer has to be in place before the callback saves the registers.
+        e.cpu.r[2] = r
+        let _ = e.check_callback()
+    }
+    r
+}
+
+/// Whether threads that wait for the same come before the running one.
+@overflow(wrap)
+priv fn Emu.is_behind(e: Emu, w: Wait) -> bool {
+    if !(w.on is .Sema | .Vpl | .Fpl | .Mbx | .Pipe | .Tls) { return false }
+    let mine = e.threads[e.me()].prio
+    for i in e.waiters(w.id) {
+        if e.threads[i].wait.sending == w.sending && (!e.by_priority(w.id, w.sending) || e.threads[i].prio <= mine) { return true }
+    }
+    false
+}
 
 /// Completes `w` at once, or blocks the running thread on it.
 @overflow(wrap)
@@ -352,20 +419,28 @@ pub fn Emu.wait_on(mut e: Emu, w: Wait) -> u32 {
     if no != 0 { return no }
     let me = e.me()
     let now = w
-    if e.acquire(mut now, e.cur) is .Some(r) {
-        e.poke(w.id)
-        // Callbacks run even if there is nothing to wait for.
-        if w.cb {
-            e.cpu.r[2] = r
-            let _ = e.check_callback()
+    if !e.is_behind(w) {
+        if w.on is .Pipe && !w.sending { e.pull(w) }
+        if e.acquire(mut now, e.cur) is .Some(r) {
+            e.poke(w.id)
+            // Callbacks run even if there is nothing to wait for.
+            return e.answer(r, w.cb)
         }
-        return r
     }
     if now.timeout != 0 {
+        if e.is_hasty(e.mem.r32(now.timeout)) {
+            if now.on is .Pipe && now.out != 0 { e.mem.w32(now.out, now.done) }
+            return e.answer(E_TIMEOUT, w.cb)
+        }
         now.until = e.now + round_wait(e.mem.r32(now.timeout)) * CLOCK_MHZ
     }
     e.threads[me].wait = now
     e.threads[me].state = .Waiting
+    if w.cb && e.callback_for(e.cur) is .Some(k) {
+        // It goes on waiting after the callback, which needs no change of threads.
+        e.enter_callback(me, k)
+        return 0
+    }
     e.to_back(me)
     e.unload()
     e.poke(w.id)
@@ -390,8 +465,9 @@ pub fn Emu.slowly(mut e: Emu, r: u32, us: u64) -> u32 {
 pub fn Emu.wake(mut e: Emu, i: u64, r: u32) {
     let w = e.threads[i].wait
     if w.timeout != 0 {
-        let left = if w.until > e.now { (w.until - e.now) / CLOCK_MHZ } else { 0 }
-        e.mem.w32(w.timeout, left.to_u32())
+        // Without a part of what `round_wait` adds.
+        let left = (w.until.saturating_sub(e.now) / CLOCK_MHZ).saturating_sub(7)
+        e.mem.w32(w.timeout, std.num.min(left, e.mem.r32(w.timeout).to_u64()).to_u32())
     }
     // Whoever gives up still learns how far it got.
     if r != 0 && w.out != 0 {
@@ -402,18 +478,24 @@ pub fn Emu.wake(mut e: Emu, i: u64, r: u32) {
     e.threads[i].wait = Wait {}
     e.threads[i].state = .Ready
     e.to_back(i)
+    e.hold = false
+}
+
+/// Whether object `id` serves the most urgent thread first, and not the one that came first.
+priv fn Emu.by_priority(e: Emu, id: u32, sending: bool) -> bool {
+    for o in e.objs { if o.uid == id { return o.attr & (if o.kind is .Pipe && !sending { 0x1000 } else { 0x100 }) != 0 } }
+    false
 }
 
 /// Threads waiting for object `id`, in the order it serves them.
 @overflow(wrap)
 pub fn Emu.waiters(e: Emu, id: u32) -> Vec<u64> {
-    let by_prio = false
-    for o in e.objs { if o.uid == id { by_prio = o.attr & 0x100 != 0 } }
     let v: Vec<u64> = []
     for i in 0..e.threads.len() {
         let t: view Thread = e.threads[i]
         if t.state != .Waiting || t.wait.id != id || id == 0 { continue }
         let at = v.len()
+        let by_prio = e.by_priority(id, t.wait.sending)
         while at > 0 {
             let u: view Thread = e.threads[v[at - 1]]
             if (by_prio && t.prio != u.prio && t.prio > u.prio) || ((!by_prio || t.prio == u.prio) && t.order > u.order) { break }
@@ -431,8 +513,16 @@ pub fn Emu.poke(mut e: Emu, id: u32) {
     let again = true
     while again {
         again = false
+        // Whether a sender and a receiver that came first could not go. Nobody overtakes them.
+        let stuck = (false, false)
         for i in e.waiters(id) {
             let w = e.threads[i].wait
+            if w.cb { if e.callback_for(e.threads[i].uid) is .Some(c) {
+                // The callback goes first and the wait on after it.
+                e.enter_callback(i, c)
+                continue
+            } }
+            if if w.sending { stuck.0 } else { stuck.1 } { continue }
             let before = w.done
             let r = e.acquire(mut w, e.threads[i].uid)
             e.threads[i].wait = w
@@ -440,10 +530,15 @@ pub fn Emu.poke(mut e: Emu, id: u32) {
             if r is .Some(code) {
                 e.wake(i, code)
                 again = true
+            } else if (w.on is .Sema | .Pipe) || (w.on is .Vpl && !e.may_pass(id)) {
+                if w.sending { stuck.0 = true } else { stuck.1 = true }
             }
         }
     }
 }
+
+/// Whether threads that ask variable pool `id` for less may pass those that ask for more.
+priv fn Emu.may_pass(e: Emu, id: u32) -> bool { e.objs.any({ o => o.uid == id && o.attr & 0x200 != 0 }) }
 
 /// Ends all waits on `id` with `r`; returns how many.
 @overflow(wrap)
@@ -459,6 +554,7 @@ pub fn Emu.drop_thread(mut e: Emu, i: u64) {
     let uid = e.threads[i].uid
     let _ = e.release_all(uid, E_DELETE)
     e.free_named(uid)
+    e.objs.retain { o => !(o.kind is .Callback) || o.owner != uid }
     let _ = try e.threads.remove(i)
 }
 
@@ -475,8 +571,13 @@ pub fn Emu.end_thread(mut e: Emu, i: u64, status: u32, result: u32) {
     e.threads[i].prio = e.threads[i].init_prio
     e.threads[i].wakeups = 0
     for w in e.waiters(uid) { e.wake(w, result) }
-    // Its mutexes go to whoever waits for them.
+    // Its mutexes and thread-local blocks go to whoever waits for them.
     for k in 0..e.objs.len() {
+        if e.objs[k].kind is .Tls {
+            let id = e.objs[k].uid
+            e.objs[k].used.retain { u => u.1 != uid }
+            e.poke(id)
+        }
         if e.objs[k].kind is .Mutex && e.objs[k].owner == uid && e.objs[k].count > 0 {
             e.objs[k].count = 0
             e.objs[k].owner = 0
@@ -512,6 +613,7 @@ pub fn Emu.enter_callback(mut e: Emu, i: u64, k: u64) {
     c.r[29] = c.r[29].wrapping_sub(0x40) & 0xfffffff0
     c.r[31] = RET_CALLBACK
     c.stop = .None
+    e.spend(5)
     e.objs[k].count = 0
     e.objs[k].arg = 0
     if live { e.cpu = c } else { e.threads[i].cpu = c }
@@ -530,9 +632,13 @@ priv fn Emu.leave_callback(mut e: Emu) {
     if gone { e.objs.retain { o => o.uid != f.callback } }
     e.cpu = f.cpu
     if f.state is .Waiting {
-        e.unload()
         e.threads[i].state = .Waiting
         e.threads[i].wait = f.wait
+        if f.wait.cb { if e.callback_for(e.cur) is .Some(k) {
+            e.enter_callback(i, k)
+            return
+        } }
+        e.unload()
         if f.wait.on is .Sleep && e.threads[i].wakeups > 0 {
             e.threads[i].wakeups -= 1
             e.wake(i, 0)
@@ -578,6 +684,7 @@ priv fn Emu.enter_interrupt(mut e: Emu) {
     e.cpu.r[4] = it.a0
     e.cpu.r[5] = it.a1
     e.cpu.r[6] = it.a2
+    e.cpu.r[7] = it.a3
     e.cpu.r[28] = it.gp
     e.cpu.r[29] = INTR_STACK
     e.cpu.r[31] = RET_INTR
@@ -589,12 +696,16 @@ priv fn Emu.leave_interrupt(mut e: Emu) {
     e.cpu = e.intr_cpu
     e.in_intr = false
     if e.obj(e.intr_uid, .Alarm) is .Some(k) {
-        if v != 0 { e.objs[k].when = e.now + v.to_u64() * CLOCK_MHZ } else {
+        if v != 0 {
+            e.objs[k].when += v.to_u64()
+            e.objs[k].fire = e.now + timer_us(e.objs[k].when.saturating_sub(e.micros())) * CLOCK_MHZ
+        } else {
             let uid = e.intr_uid
             e.objs.retain { o => o.uid != uid }
         }
     } else if e.obj(e.intr_uid, .VTimer) is .Some(k) {
         if v != 0 { e.objs[k].when += v.to_u64() } else { e.objs[k].addr = 0 }
+        e.arm(k)
     }
     e.intr_uid = 0
 }
@@ -620,12 +731,20 @@ pub fn Emu.vtimer_now(e: Emu, k: u64) -> u64 {
     if o.count == 1 { (o.past + e.micros()).wrapping_sub(o.base) } else { o.past }
 }
 
+/// How long until the handler of a timer for in `us` microseconds runs.
 @overflow(wrap)
-priv fn Emu.vtimer_due(e: Emu, k: u64) -> u64 {
-    let o: view Obj = e.objs[k]
-    if o.addr == 0 || o.count == 0 || o.when == NEVER { return NEVER }
-    let t = e.vtimer_now(k)
-    if o.when <= t { e.now } else if o.when - t > 0xffffffffffff { NEVER } else { e.now + (o.when - t) * CLOCK_MHZ }
+pub fn timer_us(us: u64) -> u64 { std.num.max(us, 205) + 40 }
+
+/// Works out when timer `k` goes off, after anything about it changed.
+@overflow(wrap)
+pub fn Emu.arm(mut e: Emu, k: u64) {
+    let uid = e.objs[k].uid
+    // What was due before does not count any more.
+    e.pending.retain { p => p.uid != uid }
+    e.objs[k].fire = NEVER
+    if e.objs[k].addr == 0 || e.objs[k].count == 0 || e.objs[k].when == NEVER { return }
+    let left = e.objs[k].when.saturating_sub(e.vtimer_now(k))
+    if left < 0xffffffffffff { e.objs[k].fire = e.now + timer_us(left) * CLOCK_MHZ }
 }
 
 @overflow(wrap)
@@ -635,8 +754,7 @@ priv fn Emu.next_event(e: Emu) -> u64 {
     for t in e.threads { if t.state == .Waiting { at = std.num.min(at, t.wait.until) } }
     for k in 0..e.objs.len() {
         match e.objs[k].kind {
-            .Alarm => at = std.num.min(at, e.objs[k].when)
-            .VTimer => at = std.num.min(at, e.vtimer_due(k))
+            .Alarm | .VTimer => at = std.num.min(at, e.objs[k].fire)
             _ => {}
         }
     }
@@ -657,7 +775,11 @@ priv fn Emu.events(mut e: Emu) {
         }
         for i in 0..e.threads.len() {
             if e.threads[i].state == .Waiting && e.threads[i].wait.on is .Vblank { 
-                if e.threads[i].wait.a <= 1 { e.wake(i, e.threads[i].wait.b) } else { e.threads[i].wait.a -= 1 }
+                // Those who wait hear of it a little later than the interrupt handlers.
+                if e.threads[i].wait.a <= 1 {
+                    e.threads[i].wait.on = .Io
+                    e.threads[i].wait.until = e.now + 55 * CLOCK_MHZ
+                } else { e.threads[i].wait.a -= 1 }
             }
         }
         e.raise(30)
@@ -666,17 +788,20 @@ priv fn Emu.events(mut e: Emu) {
         if e.threads[i].state != .Waiting || e.threads[i].wait.until > e.now { continue }
         let on = e.threads[i].wait.on
         let r = if on is .Delay | .Audio | .Io { e.threads[i].wait.b } else { E_TIMEOUT }
+        let id = e.threads[i].wait.id
         e.wake(i, r)
+        e.hold = false
+        // Whoever stood behind it may go now.
+        if r == E_TIMEOUT { e.poke(id) }
     }
     for k in 0..e.objs.len() {
         let due = match e.objs[k].kind {
-            .Alarm => e.objs[k].when <= e.now
-            .VTimer => e.vtimer_due(k) <= e.now
+            .Alarm | .VTimer => e.objs[k].fire <= e.now
             _ => false
         }
         if !due { continue }
+        e.objs[k].fire = NEVER
         let uid = e.objs[k].uid
-        if e.intr_uid == uid || e.pending.any({ p => p.uid == uid }) { continue }
         let gp = e.main_gp()
         if e.objs[k].kind is .Alarm {
             e.interrupt(Interrupt { entry: e.objs[k].addr, a0: e.objs[k].owner, a1: 0, a2: 0, gp, uid })
@@ -687,7 +812,7 @@ priv fn Emu.events(mut e: Emu) {
             e.mem.w64(0x0800f100, when)
             e.mem.w64(0x0800f108, now)
             e.objs[k].arg = 1
-            e.interrupt(Interrupt { entry: e.objs[k].addr, a0: uid, a1: 0x0800f100, a2: 0x0800f108, gp, uid })
+            e.interrupt(Interrupt { entry: e.objs[k].addr, a0: uid, a1: 0x0800f100, a2: 0x0800f108, a3: e.objs[k].owner, gp, uid })
         }
     }
 }
@@ -739,6 +864,7 @@ priv fn Emu.syscall(mut e: Emu, code: u32) needs { std.sys.Fs } {
         SYS_THREAD_RET => {
             let me = e.me()
             let v = exit_code(e.cpu.r[2])
+            e.spend(14)
             e.end_thread(me, v, v)
         }
         SYS_CALLBACK_RET => e.leave_callback()
