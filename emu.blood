@@ -191,6 +191,9 @@ pub struct Emu {
     /// Microseconds from the RTC's epoch, year 1, to power-on.
     pub epoch: u64 = 63835596800000000
     pub dialog: Dialog = Dialog {}
+    pub ask: Ask = Ask {}
+    /// Somebody is there to answer dialogs.
+    pub interactive: bool = false
     pub sdk_version: u32 = 0
     pub exited: bool = false
     /// Why the program died, for the user.

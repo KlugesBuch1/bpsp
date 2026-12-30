@@ -28,7 +28,7 @@ const CLOSE_US: u64 = 20000
 const CLOSE_SAVE_US: u64 = 1500
 /// A dialog fades in and out over this many updates.
 const FADE: u32 = 8
-/// Without a window nobody can answer: after this many updates the answer is yes.
+/// If nobody is there to answer, the answer is yes after this many updates.
 const PATIENCE: u32 = 60
 
 /// The sizes of parameters that SDK versions use.
@@ -84,16 +84,17 @@ pub fn Emu.dialog_update(mut e: Emu, kind: DialogKind) -> u32 {
     let p = e.dialog.params
     let done = match kind {
         .Save => {
-            let r = e.savedata(p)
-            e.mem.w32(p + 28, r)
-            true
+            let r = if e.interactive { e.save_dialog(p) } else { Option<u32>.Some(e.savedata(p)) }
+            if r is .Some(code) { e.mem.w32(p + 28, code) }
+            r is .Some(_)
         }
         .Message => {
-            if !e.dialog.aborted && e.dialog.updates >= PATIENCE {
+            let button = if e.dialog.aborted { Option<u32>.None } else if e.interactive { e.message_dialog(p) } else if e.dialog.updates >= PATIENCE { Option<u32>.Some(1) } else { Option<u32>.None }
+            if button is .Some(b) {
                 e.mem.w32(p + 28, 0)
-                if e.mem.r32(p) >= 0x244 { e.mem.w32(p + 0x240, 1) }
-                true
-            } else { e.dialog.aborted && e.dialog.updates >= FADE }
+                if e.mem.r32(p) >= 0x244 { e.mem.w32(p + 0x240, b) }
+            }
+            button is .Some(_) || (e.dialog.aborted && e.dialog.updates >= FADE)
         }
         _ => {
             // Everything else is cancelled.
@@ -120,4 +121,27 @@ pub fn Emu.dialog_abort(mut e: Emu, kind: DialogKind) -> u32 {
     if e.dialog_status(kind) != 2 { return if e.dialog.kind == kind { E_STATUS } else { E_WRONG_DIALOG } }
     e.dialog.aborted = true
     0
+}
+
+/// Shows a message until the user answers: 1 yes or OK, 2 no, 3 back.
+@overflow(wrap)
+priv fn Emu.message_dialog(mut e: Emu, p: u32) -> Option<u32> {
+    let options = if e.mem.r32(p) >= 0x244 { e.mem.r32(p + 0x23c) } else { 0 }
+    let choice = options & 0x10 != 0
+    if e.dialog.updates == 1 {
+        let text = e.mem.cstr(p + 60, 512)
+        if e.mem.r32(p + 52) == 0 { text = "An error has occurred. (${hex(e.mem.r32(p + 56))})\n$text" }
+        e.ask = Ask { title: "Message", text, choice, yes: options & 0x100 == 0, can_go_back: options & 0x80 == 0 }
+    }
+    match e.ask.update(e.buttons, e.mem.r32(p + 8)) {
+        .Waiting => .None
+        .Back => .Some(3)
+        .Confirm => .Some(if choice { if e.ask.yes { 1 } else { 2 } } else if options & 0x20 != 0 { 1 } else { 3 })
+    }
+}
+
+/// Draws the dialog that is open, if it has something to ask.
+pub fn Emu.draw_dialog(e: Emu, mut px: [u8]) {
+    let ours = e.dialog.kind is .Message | .Save
+    if e.interactive && ours && e.dialog.state == 2 && e.dialog.updates > 0 { e.ask.draw(mut px, e.mem.r32(e.dialog.params + 8)) }
 }

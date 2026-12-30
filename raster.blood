@@ -909,4 +909,5 @@ pub fn Emu.screen(e: Emu, mut out: [u8], blue_first: bool) {
             i += 4
         }
     }
+    e.draw_dialog(mut out)
 }

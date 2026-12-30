@@ -172,6 +172,7 @@ pub fn play(mut e: Emu, title: str, dir: str, saves: str) needs { User32, Exec, 
     let frame = 0u64
     let pad = PadState {}
     let has_pad = false
+    e.interactive = true
     let warned = false
     while !e.exited && User32.exists(window) != 0 {
         let msg = Msg {}

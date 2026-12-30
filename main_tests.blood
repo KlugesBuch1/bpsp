@@ -96,3 +96,41 @@ test "wildcards" {
     assert wild("A?C", "ABC") && wild("a*", "ABC") && wild("*", "") && wild("*C*", "ABCD") && wild("", "")
     assert !wild("A?C", "ABBC") && !wild("", "A") && !wild("A*D", "ABC")
 }
+
+/// Runs one update of the dialog with `buttons` down.
+fn press(mut e: Emu, buttons: u32) -> Option<u32> {
+    e.buttons = buttons
+    e.dialog.updates += 1
+    e.save_dialog(0x08900000)
+}
+
+test "the user picks a save, and nothing is lost without a yes" {
+    let e = Emu.new()
+    e.interactive = true
+    e.dialog = Dialog { kind: .Save, state: 2, params: 0x08900000 }
+    for n in ["A", "B"] { assert save_call(mut e, 1, n, b"first") == 0 }
+    let p: u32 = 0x08900000
+    // A list of A, B and C, to save on: C is new and saved on at once.
+    for i in 0u32..3 { e.mem.put_str(0x08920000 + i * 20, ["A", "B", "C"][i.to_u64()], 20) }
+    e.mem.w32(p + 0x60, 0x08920000)
+    e.mem.w32(p + 0x30, 5)
+    e.mem.w32(p + 8, 1)
+    assert press(mut e, 0) is .None && e.ask.items.len() == 3 && e.ask.at == 1 && !e.ask.items[2].full
+    // Over B: no first, then yes.
+    assert press(mut e, 0x4000) is .None && e.ask.choice && !e.ask.yes
+    assert press(mut e, 0) is .None && press(mut e, 0x4000) is .None && !e.ask.choice
+    assert press(mut e, 0x40) is .None && press(mut e, 0x4000) == .Some(0)
+    assert e.io.is_dir("$SAVES/GAME00001C") && e.mem.cstr(p + 0x4c, 20) == "C"
+    // Deleting B, then closing the list.
+    e.mem.w32(p + 0x30, 6)
+    e.dialog.updates = 0
+    assert press(mut e, 0) is .None && press(mut e, 0x10) is .None && press(mut e, 0x4000) is .None
+    assert press(mut e, 0x80) is .None && press(mut e, 0x4000) is .None
+    assert !e.io.is_dir("$SAVES/GAME00001B") && e.io.is_dir("$SAVES/GAME00001A") && e.ask.items.len() == 2
+    assert press(mut e, 0x2000) == .Some(1)
+}
+
+test "text is broken into lines that fit" {
+    assert wrap_text("one two\n\nthree", 400) == ["one two", "", "three"]
+    for l in wrap_text("many words that do not fit on a single line, andaveryveryverylongoneatthatwithoutspaces", 90) { assert text_width(l) <= 90 }
+}

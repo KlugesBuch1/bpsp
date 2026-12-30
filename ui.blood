@@ -1,0 +1,153 @@
+/// What the user sees of a dialog, over the program's picture, and how the buttons work in it.
+namespace bpsp
+
+pub struct Item {
+    pub name: str
+    pub title: str
+    pub note: str
+    /// Whether there is a save already.
+    pub full: bool
+}
+
+/// A question to the user.
+pub struct Ask {
+    pub title: str = ""
+    pub text: str = ""
+    pub items: Vec<Item> = []
+    pub at: u64 = 0
+    /// Yes or no is asked for, and the answer the cursor is on.
+    pub choice: bool = false
+    pub yes: bool = false
+    pub can_go_back: bool = true
+    /// Buttons that were down at the last update.
+    pub held: u32 = 0xffffffff
+}
+
+@derive(Copy, Eq)
+pub enum Answer { Waiting, Confirm, Back }
+
+const ROWS: u64 = 5
+
+/// Moves the cursor. `swap` is the program's parameter: with 1, cross confirms.
+@overflow(wrap)
+pub fn Ask.update(mut q: Ask, buttons: u32, swap: u32) -> Answer {
+    let new = buttons & ~q.held
+    q.held = buttons
+    let (yes, no) = if swap == 1 { (CROSS, CIRCLE) } else { (CIRCLE, CROSS) }
+    if q.choice {
+        if new & (LEFT | UP) != 0 { q.yes = true }
+        if new & (RIGHT | DOWN) != 0 { q.yes = false }
+    } else if q.items.len() > 0 {
+        if new & UP != 0 && q.at > 0 { q.at -= 1 }
+        if new & DOWN != 0 && q.at + 1 < q.items.len() { q.at += 1 }
+        if new & L != 0 { q.at = q.at.saturating_sub(ROWS) }
+        if new & R != 0 { q.at = std.num.min(q.at + ROWS, q.items.len() - 1) }
+    }
+    if new & yes != 0 { return .Confirm }
+    if new & no != 0 && q.can_go_back { return .Back }
+    .Waiting
+}
+
+/// Where the font has character `c`.
+priv fn letter(c: u32) -> u64 {
+    let i = if c >= 0x20 && c < 0x7f { c - 0x20 } else if c >= 0xa0 && c < 0x100 { c - 0xa0 + 95 } else { 0x3f - 0x20 }
+    i.to_u64() * (LETTER_W * LETTER_H + 2)
+}
+
+@overflow(wrap)
+priv fn hex_digit(b: u8) -> u32 { if b >= 'a' { b.to_u32() - 87 } else { b.to_u32() - 48 } }
+
+@overflow(wrap)
+pub fn text_width(s: str) -> u64 {
+    let n = 0u64
+    for c in s.chars() { n += hex_digit(LETTERS.byte(letter(c))).to_u64() }
+    n
+}
+
+/// Writes `s` on a picture of 480 by 272 pixels of four bytes, `gray` bright.
+@overflow(wrap)
+pub fn draw_text(mut px: [u8], x: u64, y: u64, s: str, gray: u32) {
+    let x = x
+    for c in s.chars() {
+        let from = letter(c)
+        for i in 0..LETTER_W * LETTER_H {
+            let a = hex_digit(LETTERS.byte(from + 1 + i))
+            let (px_x, px_y) = (x + i % LETTER_W, y + i / LETTER_W)
+            if a == 0 || px_x >= 480 || px_y >= 272 { continue }
+            let at = (px_y * 480 + px_x) * 4
+            for k in 0u64..3 { px[at + k] = ((px[at + k].to_u32() * (15 - a) + gray * a) / 15).to_u8() }
+        }
+        x += hex_digit(LETTERS.byte(from)).to_u64()
+    }
+}
+
+/// `s` in lines no wider than `width`, broken between words where possible.
+@overflow(wrap)
+pub fn wrap_text(s: str, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for l in s.split("\n") {
+        let line = ""
+        for w in l.split(" ") {
+            let longer = if line == "" { w.clone() } else { "$line $w" }
+            if text_width(longer) <= width { line = longer } else {
+                if line != "" { lines.push(line) }
+                line = ""
+                // A word that is wider than the line, as in languages without spaces.
+                for c in w.chars() {
+                    let one = ""
+                    one.push_char(c)
+                    if text_width("$line$one") > width {
+                        lines.push(line)
+                        line = ""
+                    }
+                    line.push(one)
+                }
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+/// Makes a rectangle `part` of 256 as bright and adds `more`.
+@overflow(wrap)
+priv fn shade(mut px: [u8], x: u64, y: u64, w: u64, h: u64, part: u32, more: u32) {
+    for j in y..y + h { for i in (j * 480 + x) * 4..(j * 480 + x + w) * 4 { px[i] = std.num.min(px[i].to_u32() * part / 256 + more, 255).to_u8() } }
+}
+
+/// `s` cut to `width`.
+@overflow(wrap)
+priv fn fit(s: str, width: u64) -> str {
+    let lines = wrap_text(s, width)
+    if lines.len() > 1 { "${lines[0]}..." } else { lines[0].clone() }
+}
+
+@overflow(wrap)
+pub fn Ask.draw(q: Ask, mut px: [u8], swap: u32) {
+    shade(mut px, 0, 0, 480, 272, 70, 16)
+    draw_text(mut px, 24, 12, q.title, 255)
+    shade(mut px, 24, 31, 432, 1, 0, 160)
+    if q.items.len() > 0 && !q.choice {
+        let first = q.at.saturating_sub(ROWS / 2)
+        if first + ROWS > q.items.len() { first = q.items.len().saturating_sub(ROWS) }
+        for i in first..std.num.min(first + ROWS, q.items.len()) {
+            let y = 38 + (i - first) * 40
+            if i == q.at { shade(mut px, 24, y, 432, 38, 128, 70) }
+            draw_text(mut px, 34, y + 4, fit(q.items[i].title, 400), 255)
+            draw_text(mut px, 34, y + 20, fit(q.items[i].note, 400), 190)
+        }
+    } else {
+        let lines = wrap_text(q.text, 432)
+        let rows = std.num.min(lines.len(), 11)
+        let y = 38 + (198 - rows * 17) / 2
+        for i in 0..rows { draw_text(mut px, (480 - std.num.min(text_width(lines[i]), 480)) / 2, y + i * 17, lines[i], 255) }
+    }
+    if q.choice {
+        shade(mut px, if q.yes { 150 } else { 250 }, 216, 80, 21, 128, 70)
+        draw_text(mut px, 180, 219, "Yes", 255)
+        draw_text(mut px, 282, 219, "No", 255)
+    }
+    let (yes, no) = if swap == 1 { ("Cross", "Circle") } else { ("Circle", "Cross") }
+    shade(mut px, 24, 243, 432, 1, 0, 160)
+    draw_text(mut px, 24, 250, if q.can_go_back { "$yes: OK     $no: Back" } else { "$yes: OK" }, 190)
+}
