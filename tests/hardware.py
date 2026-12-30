@@ -15,6 +15,8 @@ HERE = Path(__file__).resolve().parent
 SUITE = HERE / "pspautotests"
 COMMIT = "59f23c0475926067c3605a05d9e58ec7d13904f8"
 FOLDERS = "cpu threads gpu display ctrl intr io rtc string sysmem misc malloc loader dmac hle".split()
+# Counted on their own, so that the first score stays comparable.
+MORE = "utility".split()
 EXE = next((p for p in (HERE.parent / "bpsp.exe", HERE.parent / "bpsp") if p.is_file()), None)
 
 
@@ -46,7 +48,10 @@ def main():
     fetch()
     good = total = 0
     with ThreadPoolExecutor() as pool:
-        for folder in args or FOLDERS:
+        for folder in args or FOLDERS + MORE:
+            if not args and folder == MORE[0]:
+                print(f"{'together':10} {good:4} of {total}\n")
+                good = total = 0
             found = sorted(p for p in (SUITE / "tests" / folder).rglob("*.prx") if p.with_suffix(".expected").exists())
             results = list(pool.map(same, found))
             print(f"{folder:10} {sum(results):4} of {len(found)}", flush=True)
