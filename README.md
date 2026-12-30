@@ -2,7 +2,7 @@
 
 A PSP emulator for Windows, written in [Blood](https://blood-lang.org).
 
-- Plays homebrew and demos. Games from a store or a disc don't run yet.
+- Plays homebrew and demos. Opens disc images whose program is already decrypted, but no commercial game has been tried yet.
 - Needs no firmware files: it answers the calls programs make to Sony's firmware itself.
 - Translates programs to x86-64 machine code as they run and draws eight pixels at a time.
 - Written from scratch, with no code from other emulators.
@@ -11,7 +11,9 @@ A PSP emulator for Windows, written in [Blood](https://blood-lang.org).
 
 ## Use
 
-Drop an `EBOOT.PBP` on `bpsp.exe`, or start it and choose one. The program sees the files in its folder and saves there.
+Drop an `EBOOT.PBP` or a disc image on `bpsp.exe`, or start it and choose one. A homebrew program sees the files in its folder and saves there.
+
+Disc images can be ISO or CSO. bpsp reads them bit by bit, so their size doesn't matter. Their `EBOOT.BIN` has to be decrypted: bpsp has none of Sony's keys.
 
 | PSP | Keyboard | Game pad |
 |---|---|---|
@@ -31,7 +33,7 @@ Without a window, for tests:
 bpsp EBOOT.PBP --frames 600 --screenshot out.ppm
 ```
 
-It prints what the program prints. `--buttons 4000` holds buttons down and `--root folder` gives the program the files in a folder. Without a window saves are only kept with `--saves folder`.
+It prints what the program prints. `--buttons 4000` holds buttons down and `--root folder` gives the program the files in a folder, `--disc image` puts a disc in the drive. Without a window saves are only kept with `--saves folder`.
 
 ## How fast it is
 
@@ -58,12 +60,12 @@ Processor time on one core of a 2.3 GHz Xeon server, without a window. How long 
 | Part | Same as a PSP | | |
 |---|--:|--:|:--|
 | Processor & vector unit | 28 of 56 | 50% | `██████████░░░░░░░░░░` |
-| Threads & waiting | 83 of 165 | 50% | `██████████░░░░░░░░░░` |
+| Threads & waiting | 84 of 165 | 50% | `██████████░░░░░░░░░░` |
 | Graphics | 45 of 116 | 39% | `████████░░░░░░░░░░░░` |
 | Everything else | 15 of 73 | 21% | `████░░░░░░░░░░░░░░░░` |
-| **Together** | 171 of 410 | 42% | `████████░░░░░░░░░░░░` |
+| **Together** | 172 of 410 | 42% | `████████░░░░░░░░░░░░` |
 
-The system's dialogs count on their own: 24 of 28, with saves right in all tests but one, which was recorded without a memory stick.
+Two parts count on their own: the system's dialogs with 24 of 28 (saves are right in all tests but one, which was recorded without a memory stick) and the disc drive with 4 of 6 (the other two need discs that don't come with the tests).
 
 Many of the others differ in a few lines, often about timing or rare errors.
 
@@ -71,10 +73,10 @@ The demo [Suicide Barbie](https://github.com/theblacklotus/suicide-barbie), [Apo
 
 ## Limits
 
-- Encrypted programs and disc images don't open.
+- Encrypted programs don't open.
 - No video, no ATRAC3 or MP3 through the firmware, no network, no Sony fonts. The keyboard dialog closes at once, and dialogs show only western letters.
 - The graphics chip is drawn on one processor core. Very full scenes run below full speed.
-- Files are kept in memory while a program runs, at most 512 MB per folder.
+- Files are kept in memory while a program runs, at most 512 MB per folder. Disc images are not.
 - The PSP's clock shows UTC.
 - The processor must be x86-64 with AVX2.
 
