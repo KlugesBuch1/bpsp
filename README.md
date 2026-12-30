@@ -23,13 +23,15 @@ Drop an `EBOOT.PBP` on `bpsp.exe`, or start it and choose one. The program sees 
 
 Hold Tab to go faster.
 
+Games save to `%APPDATA%\bpsp\SAVEDATA`, or to the folder after `--saves`. The saves of a PSP are encrypted, so they don't open here, and these don't open on a PSP.
+
 Without a window, for tests:
 
 ```
 bpsp EBOOT.PBP --frames 600 --screenshot out.ppm
 ```
 
-It prints what the program prints. `--buttons 4000` holds buttons down and `--root folder` gives the program the files in a folder.
+It prints what the program prints. `--buttons 4000` holds buttons down and `--root folder` gives the program the files in a folder. Without a window saves are only kept with `--saves folder`.
 
 ## How fast it is
 
@@ -58,8 +60,10 @@ Processor time on one core of a 2.3 GHz Xeon server, without a window. How long 
 | Processor & vector unit | 28 of 56 | 50% | `██████████░░░░░░░░░░` |
 | Threads & waiting | 83 of 165 | 50% | `██████████░░░░░░░░░░` |
 | Graphics | 45 of 116 | 39% | `████████░░░░░░░░░░░░` |
-| Everything else | 14 of 73 | 19% | `████░░░░░░░░░░░░░░░░` |
-| **Together** | 170 of 410 | 41% | `████████░░░░░░░░░░░░` |
+| Everything else | 15 of 73 | 21% | `████░░░░░░░░░░░░░░░░` |
+| **Together** | 171 of 410 | 42% | `████████░░░░░░░░░░░░` |
+
+The system's dialogs count on their own: 24 of 28, with saves right in all tests but one, which was recorded without a memory stick.
 
 Many of the others differ in a few lines, often about timing or rare errors.
 
@@ -68,7 +72,7 @@ The demo [Suicide Barbie](https://github.com/theblacklotus/suicide-barbie), [Apo
 ## Limits
 
 - Encrypted programs and disc images don't open.
-- No video, no ATRAC3 or MP3 through the firmware, no network, no Sony fonts. Message, save and keyboard dialogs close at once.
+- No video, no ATRAC3 or MP3 through the firmware, no network, no Sony fonts. The keyboard dialog closes at once, and dialogs show only western letters.
 - The graphics chip is drawn on one processor core. Very full scenes run below full speed.
 - Files are kept in memory while a program runs, at most 512 MB per folder.
 - The PSP's clock shows UTC.
