@@ -174,7 +174,7 @@ pub fn play(mut e: Emu, title: str, dir: str, saves: str) needs { User32, Exec, 
     let has_pad = false
     e.interactive = true
     let warned = false
-    while !e.exited && User32.exists(window) != 0 {
+    while !(e.exited && e.next is .None) && User32.exists(window) != 0 {
         let msg = Msg {}
         while User32.peek(mut msg, 0, 0, 0, 1) != 0 {
             let _ = User32.translate(msg)

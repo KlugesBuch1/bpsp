@@ -24,10 +24,10 @@ pub fn u16_at(d: [u8], at: u64) -> u32 { if at + 2 <= d.len() { std.bytes.load_u
 @overflow(wrap)
 pub fn u32_at(d: [u8], at: u64) -> u32 { if at + 4 <= d.len() { std.bytes.load_u32_le(d, at) } else { 0 } }
 
-/// Starts the program in `data`, a file at `path` on the PSP's file system.
+/// Loads the program `data`, which lies at `path`, and prepares its first thread. Without `args` it gets its path.
 @overflow(wrap)
-pub fn Emu.boot(mut e: Emu, path: str, data: [u8]) fails { LoadError } {
-    let m = e.load_module(data)?
+pub fn Emu.boot(mut e: Emu, path: str, data: [u8], args: [u8]) fails { LoadError } {
+    let m = e.load_module(data, false)?
     let entry = e.modules[m].entry
     e.cpu.r[28] = e.modules[m].gp
     let full = e.io.resolve(path)
@@ -36,9 +36,32 @@ pub fn Emu.boot(mut e: Emu, path: str, data: [u8]) fails { LoadError } {
     e.io.cwd = if full.starts_with("disc0:") { "disc0:/PSP_GAME/USRDIR" } else if part(full, 0, cut).ends_with(":/") { part(full, 0, cut) } else { part(full, 0, std.num.max(cut, 1) - 1) }
     let uid = e.thread_create("root", entry, 0x20, 0x40000, 0x80000000)
     let .Some(i) = e.find(uid) else { fail LoadError.NoMemory }
-    // The program's own path is its only argument.
-    e.mem.put_str(0x08000200, full, 256)
-    e.thread_start(i, std.num.min(full.len().to_u32() + 1, 256), 0x08000200)
+    let own = std.bytes.of_str("$full\0")
+    let given = if args.len() > 0 { args } else { own.view_of() }
+    let n = std.num.min(given.len(), 4096)
+    e.mem.write(ARGS, given[0..n])
+    e.thread_start(i, n.to_u32(), ARGS)
+}
+
+/// Where a program's arguments wait for its first thread.
+const ARGS: u32 = 0x08001000
+
+/// Runs the program that the last one asked for, in a machine that keeps nothing but its files.
+pub fn Emu.restart(mut e: Emu) needs { std.sys.Fs } {
+    let .Some(next) = std.mem.replace(mut e.next, .None) else { return }
+    let (path, args) = move next
+    let io = std.mem.replace(mut e.io, Io.new())
+    io.open.clear()
+    let fresh = Emu.new()
+    fresh.io = move io
+    fresh.epoch = e.epoch + e.micros()
+    fresh.buttons = e.buttons
+    fresh.stick = e.stick
+    fresh.out = std.mem.replace(mut e.out, std.bytes.Bytes.new())
+    fresh.log = std.mem.replace(mut e.log, std.bytes.Bytes.new())
+    e = move fresh
+    let data = e.io.load(path) ?? []
+    try { e.boot(path, data, args)? } catch { x => e.die(x.text()) }
 }
 
 priv fn starts_program(d: [u8]) -> bool { u32_at(d, 0) == 0x464c457f || u32_at(d, 0) == 0x50425000 }
@@ -53,7 +76,7 @@ pub fn Emu.game_program(mut e: Emu) -> str needs { std.sys.Fs } {
 
 /// Loads a module and answers its index in `modules`.
 @overflow(wrap)
-pub fn Emu.load_module(mut e: Emu, file: [u8]) -> u64 fails { LoadError } {
+pub fn Emu.load_module(mut e: Emu, file: [u8], high: bool) -> u64 fails { LoadError } {
     let d = file
     if u32_at(d, 0) == 0x50425000 { // "\0PBP": the program is the seventh part
         let from = u32_at(d, 0x20).to_u64()
@@ -83,12 +106,18 @@ pub fn Emu.load_module(mut e: Emu, file: [u8]) -> u64 fails { LoadError } {
     let base = 0u32
     if relocatable {
         // The first module sits where the firmware puts it.
-        let at = if e.modules.is_empty() { e.alloc("module", 2, hi, 0x08804000, uid) } else { e.alloc("module", 0, hi, 0, uid) }
+        let at = if e.modules.is_empty() { e.alloc("module", 2, hi, 0x08804000, uid) } else { e.alloc("module", if high { 1 } else { 0 }, hi, 0, uid) }
         let .Some(a) = at else { fail LoadError.NoMemory }
         base = a
     } else {
         if !e.mem.ok(lo) || !e.mem.ok(hi - 1) { fail LoadError.Damaged { what: "it loads outside memory" } }
         if e.alloc("module", 2, hi - (lo & 0xffffff00), lo & 0x1fffff00, uid) is .None { fail LoadError.NoMemory }
+    }
+
+    // The firmware keeps something of its own below programs, and a little near the end of memory.
+    if e.modules.is_empty() {
+        let _ = e.alloc("system", 2, 0x4000, USER_LO, e.uid())
+        let _ = e.alloc("system", 2, 0x100, USER_HI - 0x200, e.uid())
     }
 
     let segs: Vec<u32> = []
@@ -133,14 +162,41 @@ pub fn Emu.load_module(mut e: Emu, file: [u8]) -> u64 fails { LoadError } {
     if module_info_section(d) is .Some(at) { info = base + at }
     let gp = e.mem.r32(info + 32)
     let entry = u32_at(d, 24)
-    let m = Module {
-        uid, attr: e.mem.r16(info), name: e.mem.cstr(info + 4, 28), entry: if entry == 0xffffffff { 0 } else { base + entry },
-        gp, base: if relocatable { base } else { lo }, size: hi - (if relocatable { 0 } else { lo }),
+    let (text, data) = code_and_data(d)
+    let bss = 0u32
+    let count = 0u32
+    for i in 0..phnum {
+        let p = phoff + i * 32
+        if u32_at(d, p) != 1 { continue }
+        bss += u32_at(d, p + 20) - u32_at(d, p + 16)
+        count += 1
     }
-    e.link_exports(e.mem.r32(info + 36), e.mem.r32(info + 40))
+    let m = Module {
+        uid, attr: e.mem.r16(info), version: e.mem.r16(info + 2), name: e.mem.cstr(info + 4, 28),
+        entry: if entry == 0xffffffff { 0 } else { base + entry },
+        gp, base: if relocatable { base } else { lo }, size: hi - (if relocatable { 0 } else { lo }), text, data, bss, segments: count,
+    }
+    e.link_exports(mut m, e.mem.r32(info + 36), e.mem.r32(info + 40))
+    if m.start == 0 { m.start = m.entry }
     e.link_imports(e.mem.r32(info + 44), e.mem.r32(info + 48))
+    let id = m.uid
     e.modules.push(move m)
+    e.offer_exports(id)
     e.modules.len() - 1
+}
+
+/// How many bytes of the file are code and constants, and how many are data it can change.
+@overflow(wrap)
+priv fn code_and_data(d: [u8]) -> (u32, u32) {
+    let shoff = u32_at(d, 32).to_u64()
+    let (text, data) = (0u32, 0u32)
+    for i in 0..u16_at(d, 48).to_u64() {
+        let s = shoff + i * 40
+        if shoff == 0 || u32_at(d, s + 4) != 1 { continue }
+        let flags = u32_at(d, s + 8)
+        if flags & 3 == 2 { text += u32_at(d, s + 20) } else if flags & 3 == 3 { data += u32_at(d, s + 20) }
+    }
+    (text, data)
 }
 
 /// The address of section `.rodata.sceModuleInfo`, if the file still has section names.
@@ -260,20 +316,30 @@ priv fn Emu.relocate_packed(mut e: Emu, r: [u8], segs: Vec<u32>) {
     }
 }
 
-/// Reads the export tables and gives earlier modules' stubs that wanted them the real address.
+/// Reads the export tables: the module's own entry points, and what other modules may call.
 @overflow(wrap)
-priv fn Emu.link_exports(mut e: Emu, from: u32, to: u32) {
+priv fn Emu.link_exports(mut e: Emu, mut m: Module, from: u32, to: u32) {
     let at = from
     while at < to {
         let words = e.mem.r8(at + 8)
         let vars = e.mem.r8(at + 9)
         let funcs = e.mem.r16(at + 10)
         let table = e.mem.r32(at + 12)
-        for i in 0..funcs {
+        for i in 0..funcs + vars {
             let nid = e.mem.r32(table + i * 4)
             let addr = e.mem.r32(table + (funcs + vars + i) * 4)
-            // The table without a name holds the module's own entry points.
-            if e.mem.r32(at) != 0 { e.exports.push((nid, addr)) }
+            if e.mem.r32(at) != 0 {
+                if i < funcs { e.exports.push((nid, addr, m.uid)) }
+                continue
+            }
+            // The table without a name holds what the kernel wants to know.
+            match nid {
+                0xd632acdb => m.start = addr
+                0xcee8593c => m.stop = addr
+                0x0f7c276c => m.start_params = addr
+                0xcf0cc697 => m.stop_params = addr
+                _ => {}
+            }
         }
         if words == 0 { break }
         at += words * 4
@@ -299,7 +365,7 @@ priv fn Emu.link_imports(mut e: Emu, from: u32, to: u32) {
                 e.mem.w32(stub, 0x08000000 | ((a >> 2) & 0x03ffffff)) // j
                 e.mem.w32(stub + 4, 0)
             } else {
-                e.imports.push((lib.clone(), nid))
+                e.imports.push((lib.clone(), nid, stub))
                 e.mem.w32(stub, 0x03e00008) // jr $ra
                 e.mem.w32(stub + 4, sys_op((e.imports.len() - 1).to_u32()))
             }
@@ -307,49 +373,4 @@ priv fn Emu.link_imports(mut e: Emu, from: u32, to: u32) {
         if words == 0 { break }
         at += words * 4
     }
-}
-
-@overflow(wrap)
-pub fn Emu.sys_load_module(mut e: Emu) -> u32 needs { std.sys.Fs } {
-    let path = e.mem.cstr(e.a(0), 1023)
-    let .Some(data) = e.io.load(path) else { return 0x80010002 }
-    if u32_at(data, 0) == 0x5053507e {
-        // Games bring copies of the firmware's libraries, whose calls bpsp answers itself: an empty module will do.
-        let uid = e.uid()
-        let name = std.text.from_utf8_lossy(data.view_of()[10..std.num.min(data.len(), 38)])
-        e.warn("Encrypted module left out: $path")
-        e.modules.push(Module { uid, attr: 0, name, entry: 0, gp: 0, base: 0, size: 0 })
-        return uid
-    }
-    let r = try { Option<u64>.Some(e.load_module(data)?) } catch { _ => Option<u64>.None }
-    if r is .Some(m) { return e.modules[m].uid }
-    e.warn("Could not load the module $path")
-    0x80020148
-}
-
-/// Runs the module's entry on its own thread while the caller waits.
-@overflow(wrap)
-pub fn Emu.sys_start_module(mut e: Emu) -> Option<u32> {
-    let uid = e.a(0)
-    let (len, arg) = (e.a(1), e.a(2))
-    let (entry, gp) = (0u32, 0u32)
-    let found = false
-    for m in e.modules { if m.uid == uid { entry = m.entry; gp = m.gp; found = true } }
-    if !found { return .Some(0x8002012e) }
-    if entry == 0 { return .Some(uid) }
-    let id = e.thread_create("SceModmgrStart", entry, 0x20, 0x40000, 0x80000000)
-    let .Some(i) = e.find(id) else { return .Some(E_NO_MEMORY) }
-    e.threads[i].gp = gp
-    e.thread_start(i, len, arg)
-    e.threads[i].cpu.r[31] = RET_MODULE
-    .Some(e.wait_on(Wait { on: .ThreadEnd, id }))
-}
-
-@overflow(wrap)
-pub fn Emu.sys_unload_module(mut e: Emu) -> u32 {
-    let uid = e.a(0)
-    if !e.modules.any({ m => m.uid == uid }) { return 0x8002012e }
-    let _ = e.free_named(uid)
-    e.modules.retain { m => m.uid != uid }
-    0
 }

@@ -96,11 +96,11 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
             title = sfo_text(parse_sfo(e.io.load("disc0:/PSP_GAME/PARAM.SFO") ?? []), "TITLE")
             let from = e.game_program()
             let .Some(data) = e.io.load(from) else { fail BadDisc { why: "There is no game on this disc image, or it is damaged." } }
-            e.boot(from, data)?
+            e.boot(from, data, [])?
         } else {
             let data = std.sys.Fs.read(path)?
             e.io.put("$HOME/EBOOT.PBP", data.clone())
-            e.boot("$HOME/EBOOT.PBP", data)?
+            e.boot("$HOME/EBOOT.PBP", data, [])?
         }
     } catch {
         BadDisc { why } => { failed = why }
@@ -112,7 +112,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
     } else if failed == "" {
         e.buttons = buttons
         for _f in 0..frames {
-            if e.exited { break }
+            if e.exited && e.next is .None { break }
             e.run_frame()
             let _ = try std.sys.Stdio.write_out(e.out)
             e.out.clear()

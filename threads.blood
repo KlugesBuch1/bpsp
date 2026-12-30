@@ -94,10 +94,10 @@ pub fn exit_code(v: u32) -> u32 { if v.to_i32() < 0 { 0x800200d2 } else { v } }
 
 @overflow(wrap)
 pub fn Emu.sys_thread_exit(mut e: Emu, delete: bool) {
-    let me = e.me()
+    let me = e.cur
     let s = exit_code(e.a(0))
     e.spend(14)
-    e.end_thread(me, s, s)
+    e.end_thread(e.me(), s, s)
     if delete { e.drop_thread(me) }
 }
 
@@ -109,7 +109,7 @@ pub fn Emu.sys_thread_terminate(mut e: Emu, delete: bool) -> u32 {
     let .Some(i) = e.find(uid) else { return E_UNKNOWN_THID }
     if e.threads[i].state == .Dormant && !delete { return E_DORMANT }
     if e.threads[i].state != .Dormant { e.end_thread(i, E_TERMINATED, E_TERMINATED) }
-    if delete { e.drop_thread(i) }
+    if delete { e.drop_thread(uid) }
     // Whoever waited for its end is ready, but nothing hands over the CPU.
     e.hold = true
     e.spend(12)
@@ -122,7 +122,7 @@ pub fn Emu.sys_thread_delete(mut e: Emu) -> u32 {
     if e.a(0) == 0 || e.a(0) == e.cur { return E_NOT_DORMANT }
     let .Some(i) = e.find(e.a(0)) else { return E_UNKNOWN_THID }
     if e.threads[i].state != .Dormant { return E_NOT_DORMANT }
-    e.drop_thread(i)
+    e.drop_thread(e.a(0))
     e.spend(55)
     0
 }
@@ -279,7 +279,7 @@ priv fn status_bits(t: Thread, running: bool) -> u32 {
 
 priv fn wait_type(w: Wait) -> u32 {
     match w.on {
-        .Vblank | .Audio | .Io | .Umd | .Tls | .Pad | .Async | .Volatile => 4
+        .Vblank | .Audio | .Io | .Umd | .Tls | .Pad | .Async | .Volatile | .Load => 4
         .Nothing => 0
         .Sleep => 1
         .Delay => 2

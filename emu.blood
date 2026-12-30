@@ -36,7 +36,7 @@ pub const E_COUNT: u32 = 0x800201bd
 
 /// What a thread waits for.
 @derive(Copy, Eq)
-pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io, Umd, Tls, Pad, Async, Volatile }
+pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io, Umd, Tls, Pad, Async, Volatile, Load }
 
 @derive(Copy)
 pub struct Wait {
@@ -150,8 +150,21 @@ pub struct Interrupt {
 @derive(Copy)
 pub struct SubIntr { pub line: u32, pub no: u32, pub entry: u32, pub arg: u32, pub on: bool }
 
+@derive(Copy, Eq)
+pub enum Phase { Loaded, Started, Stopped }
+
 pub struct Module {
-    pub uid: u32, pub attr: u32, pub name: str, pub entry: u32, pub gp: u32, pub base: u32, pub size: u32
+    pub uid: u32, pub attr: u32, pub version: u32 = 0x0101, pub name: str, pub entry: u32, pub gp: u32, pub base: u32, pub size: u32
+    pub text: u32 = 0
+    pub data: u32 = 0
+    pub bss: u32 = 0
+    pub segments: u32 = 0
+    /// `module_start` and `module_stop`, and what they say about the threads they want. 0 if missing.
+    pub start: u32 = 0
+    pub stop: u32 = 0
+    pub start_params: u32 = 0
+    pub stop_params: u32 = 0
+    pub phase: Phase = .Loaded
 }
 
 pub struct Emu {
@@ -173,9 +186,9 @@ pub struct Emu {
     pub blocks: Vec<Block> = []
     pub modules: Vec<Module> = []
     /// (library, NID) of each import; `syscall n` calls entry `n`.
-    pub imports: Vec<(str, u32)> = []
+    pub imports: Vec<(str, u32, u32)> = []
     /// (NID, address) of everything loaded modules export.
-    pub exports: Vec<(u32, u32)> = []
+    pub exports: Vec<(u32, u32, u32)> = []
     pub next_uid: u32 = 0x100
     pub order: i64 = 0
     /// Threads that a call woke have to wait until the running one gives way.
@@ -213,6 +226,11 @@ pub struct Emu {
     /// The callbacks for changes of power, 0 for a free slot.
     pub power_cbs: [u32; 16]
     pub volatile_held: bool = false
+    /// Threads that run a module's start or stop function.
+    pub errands: Vec<Errand> = []
+    pub loads: Vec<Loading> = []
+    /// The program that this one wants to run in its place, and the arguments for it.
+    pub next: Option<(str, Vec<u8>)> = .None
     /// Whether there is a picture since the last vertical blank.
     pub shown: bool = true
     pub stick: (u32, u32)
@@ -574,18 +592,20 @@ pub fn Emu.release_all(mut e: Emu, id: u32, r: u32) -> u32 {
 
 /// Frees thread `i`'s stack and forgets it.
 @overflow(wrap)
-pub fn Emu.drop_thread(mut e: Emu, i: u64) {
-    let uid = e.threads[i].uid
+pub fn Emu.drop_thread(mut e: Emu, uid: u32) {
     let _ = e.release_all(uid, E_DELETE)
     e.free_named(uid)
     e.objs.retain { o => !(o.kind is .Callback) || o.owner != uid }
-    let _ = try e.threads.remove(i)
+    e.threads.retain { t => t.uid != uid }
 }
 
 /// Makes thread `i` dormant and tells those waiting for its end.
 @overflow(wrap)
 pub fn Emu.end_thread(mut e: Emu, i: u64, status: u32, result: u32) {
     let uid = e.threads[i].uid
+    let result = e.module_ran(uid, status) ?? result
+    // Another thread may have gone with its module.
+    let i = e.find(uid) ?? i
     if e.cur == uid { e.unload() }
     e.threads[i].state = .Dormant
     e.threads[i].suspended = false
@@ -842,6 +862,7 @@ pub fn Emu.arm(mut e: Emu, k: u64) {
 @overflow(wrap)
 priv fn Emu.next_event(e: Emu) -> u64 {
     let at = std.num.min(e.next_vblank, e.async_due())
+    for l in e.loads { at = std.num.min(at, l.at) }
     for p in e.pending { at = std.num.min(at, p.at) }
     for t in e.threads { if t.state == .Waiting { at = std.num.min(at, t.wait.until) } }
     for k in 0..e.objs.len() {
@@ -912,6 +933,7 @@ pub fn Emu.run_until(mut e: Emu, until: u64) needs { Exec, std.sys.Fs } {
         e.events()
         e.enter_interrupt()
         e.async_begin()
+        e.module_loads()
         if !e.in_intr { e.resched() }
         let end = std.num.min(until, e.next_event())
         if e.cur == 0 && !e.in_intr {
@@ -942,6 +964,7 @@ pub fn Emu.run_until(mut e: Emu, until: u64) needs { Exec, std.sys.Fs } {
 /// Runs to the next vblank.
 @overflow(wrap)
 pub fn Emu.run_frame(mut e: Emu) needs { Exec, std.sys.Fs } {
+    if e.exited && e.next is .Some(_) { e.restart() }
     let v = e.next_vblank
     e.run_until(v)
     e.events()
@@ -962,12 +985,11 @@ priv fn Emu.syscall(mut e: Emu, code: u32) needs { std.sys.Fs } {
         n if n >= SYS_MTIC && n < SYS_MTIC + 32 => e.intr_off = e.cpu.g(code) != 1
         SYS_MODULE_RET => {
             let me = e.me()
+            let uid = e.cur
             let v = e.cpu.r[2]
-            // Whoever started the module gets its id.
-            let id = 0u32
-            for m in e.modules { if m.entry == e.threads[me].entry { id = m.uid } }
-            e.end_thread(me, v, id)
-            e.drop_thread(me)
+            let v = exit_code(v)
+            e.end_thread(me, v, v)
+            e.drop_thread(uid)
         }
         _ => {
             let i = code.to_u64()

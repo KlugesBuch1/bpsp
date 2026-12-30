@@ -38,15 +38,15 @@ test "memory mirrors, and what is not mapped is ignored" {
 
 test "a program that is not one is refused" {
     let e = Emu.new()
-    assert (try e.load_module("not a program at all")).is_err()
-    assert (try e.load_module("\x7fELF")).is_err()
-    let r = try e.load_module("~PSP encrypted")
+    assert (try e.load_module("not a program at all", false)).is_err()
+    assert (try e.load_module("\x7fELF", false)).is_err()
+    let r = try e.load_module("~PSP encrypted", false)
     assert r is .Err(x) && x.text().contains("encrypted")
 }
 
 test "an elf file runs and prints" {
     let e = Emu.new()
-    e.boot("ms0:/PSP/GAME/a/EBOOT.PBP", hello())?
+    e.boot("ms0:/PSP/GAME/a/EBOOT.PBP", hello(), [])?
     provide { std.Unsafe } { provide { Exec, std.sys.MemFs } { for _i in 0..3 { e.run_frame() } } }
     assert e.exited && e.error == ""
     assert e.out.to_str()? == "hi" && e.io.cwd == "ms0:/PSP/GAME/a"
@@ -196,4 +196,24 @@ test "power: the clock comes in steps and callbacks have 16 places" {
     assert e.volatile_lock(0, 0, 0, false) == 0
     assert e.volatile_lock(0, 0, 0, false) == 0x802b0200
     assert e.volatile_unlock(0) == 0
+}
+
+test "modules: one that will not start goes away, and one that runs has to stop first" {
+    let e = Emu.new()
+    let t = e.thread_create("main", 0x08900000, 0x20, 0x1000, 0)
+    e.cur = t
+    for id in [100u32, 101] { e.modules.push(Module { uid: id, attr: 0, name: "m", entry: 0, gp: 0, base: 0, size: 0 }) }
+    e.modules[1].start = 0x08900000
+    assert e.module_start(100, 0, 0, 0, 0) == 100
+    assert e.module_start(100, 0, 0, 0, 0) == 0x80020001
+    assert e.module_unload(100) == 0x80020138
+    assert e.module_stop(100, 0, 0, 0, 0) == 0
+    let _ = e.module_unload(100)
+    assert e.module(100) is .None
+    e.cur = t
+    assert e.module_stop(101, 0, 0, 0, 0) == 0x80020134
+    let _ = e.module_start(101, 0, 0, 0, 0)
+    assert e.errands.len() == 1
+    assert e.module_ran(e.errands[0].thread, 1) == .Some(0)
+    assert e.module(101) is .None
 }

@@ -1,0 +1,266 @@
+/// `sceKernelLoadModule` and the rest: programs that load parts of themselves while they run.
+namespace bpsp
+
+const E_NO_MODULE: u32 = 0x8002012e
+const E_NOT_STARTED: u32 = 0x80020134
+const E_STOPPED: u32 = 0x80020135
+const E_NO_STOP: u32 = 0x80020136
+const E_NO_REMOVE: u32 = 0x80020138
+
+/// A thread runs `start` or `stop` of a module while another waits for it.
+@derive(Copy)
+pub struct Errand {
+    pub thread: u32
+    pub module: u32
+    pub stop: bool
+    /// Where the function's result goes, 0 for nowhere.
+    pub status: u32
+    /// The waiting thread belongs to the module, which goes away with it if it stops: the thread's exit code.
+    pub leave: Option<u32> = .None
+}
+
+pub fn Emu.module(e: Emu, uid: u32) -> Option<u64> { e.modules.find_index({ m => m.uid == uid }) }
+
+/// The module that has address `at`, as far as the kernel knows.
+@overflow(wrap)
+pub fn Emu.module_at(e: Emu, at: u32) -> Option<u64> {
+    let at = at & 0x1fffffff
+    e.modules.find_index({ m => at >= m.base & 0x1fffffff && at - (m.base & 0x1fffffff) < (if m.text == 0 { m.size } else { m.text + m.data + m.bss }) })
+}
+
+/// A module that a thread waits for.
+pub struct Loading { pub thread: u32, pub path: str, pub high: bool, pub at: u64 }
+
+/// Loading takes a while, in which other threads run and may even use the memory it goes to.
+@overflow(wrap)
+pub fn Emu.module_load(mut e: Emu, path: str, opt: u32) -> u32 {
+    let no = e.cannot_wait()
+    if no != 0 { return no }
+    let us = if e.io.find(e.io.resolve(path)) is .Some(f) { 10000 + e.io.files[f].data.len() / 16 } else { 10000 }
+    let high = opt != 0 && e.mem.r8(opt.wrapping_add(16)) == 1
+    e.loads.push(Loading { thread: e.cur, path: path.clone(), high, at: e.now + us * CLOCK_MHZ })
+    e.wait_on(Wait { on: .Load })
+}
+
+/// Finishes the loads whose time is up.
+pub fn Emu.module_loads(mut e: Emu) needs { std.sys.Fs } {
+    while e.loads.find_index({ l => l.at <= e.now }) is .Some(k) {
+        let .Some(l) = (try e.loads.remove(k)).ok() else { return }
+        let r = e.module_read(l.path, l.high)
+        if e.find(l.thread) is .Some(i) { if e.threads[i].wait.on is .Load { e.wake(i, r) } }
+    }
+}
+
+priv fn Emu.module_read(mut e: Emu, path: str, high: bool) -> u32 needs { std.sys.Fs } {
+    let .Some(data) = e.io.load(path) else {
+        e.warn("Not found: $path")
+        return 0x80010002
+    }
+    if u32_at(data, 0) == 0x5053507e {
+        // Games bring copies of the firmware's libraries, whose calls bpsp answers itself: an empty module will do.
+        let uid = e.uid()
+        let name = std.text.from_utf8_lossy(data.view_of()[10..std.num.min(data.len(), 38)])
+        e.warn("Encrypted module left out: $path")
+        e.modules.push(Module { uid, attr: 0, name, entry: 0, gp: 0, base: 0, size: 0 })
+        return uid
+    }
+    let r = try { Option<u64>.Some(e.load_module(data, high)?) } catch { _ => Option<u64>.None }
+    if r is .Some(m) { return e.modules[m].uid }
+    e.warn("Could not load the module $path")
+    0x80020148
+}
+
+/// Lets a new module serve the imports that nobody served so far.
+pub fn Emu.offer_exports(mut e: Emu, uid: u32) {
+    for x in e.exports {
+        if x.2 != uid { continue }
+        for (_lib, nid, stub) in e.imports { if nid == x.0 && stub != 0 {
+            e.mem.w32(stub, 0x08000000 | ((x.1 >> 2) & 0x03ffffff)) // j
+            e.mem.w32(stub.wrapping_add(4), 0)
+        } }
+    }
+}
+
+/// Runs `func` of module `m` on a thread of its own, for which the caller waits. The module's wishes about it
+/// are at `params`, and those of the caller at `opt` go first.
+@overflow(wrap)
+priv fn Emu.module_run(mut e: Emu, m: u64, func: u32, params: u32, opt: u32, len: u32, arg: u32, errand: Errand) -> u32 {
+    let (prio, stack, attr) = (0x20u32, 0x40000u32, 0u32)
+    if opt != 0 && e.sdk_version >= 0x03000000 && e.mem.r32(opt) != 20 { return 0x800201bc }
+    if params != 0 {
+        // Count, priority, stack size and attributes; -1 for whatever is usual.
+        let (p, s, a) = (e.mem.r32(params + 4), e.mem.r32(params + 8), e.mem.r32(params + 12))
+        if p != 0xffffffff { prio = p }
+        if s != 0xffffffff && s != 0 { stack = s }
+        if a != 0xffffffff {
+            if a & 0x1000 != 0 { return E_ATTR }
+            attr = a & 0x4000
+        }
+    }
+    if opt != 0 {
+        let part = e.mem.r32(opt + 4)
+        if part != 0 && part != 2 && part != 6 { return 0x80020132 }
+        if e.mem.r32(opt + 8) != 0 { stack = e.mem.r32(opt + 8) }
+        if e.mem.r32(opt + 12) != 0 { prio = e.mem.r32(opt + 12) }
+        let a = e.mem.r32(opt + 16)
+        if a & 0xff0f1fff != 0 { return 0x80020001 }
+        attr = attr | a
+    }
+    if stack > 0x02000000 { return E_NO_MEMORY }
+    let id = e.thread_create(if errand.stop { "SceModmgrStop" } else { "SceModmgrStart" }, func, prio, stack, 0x80000000 | attr)
+    let .Some(i) = e.find(id) else { return id }
+    e.threads[i].gp = e.modules[m].gp
+    e.thread_start(i, len, arg)
+    e.threads[i].cpu.r[31] = RET_MODULE
+    let errand = errand
+    errand.thread = id
+    e.errands.push(errand)
+    e.wait_on(Wait { on: .ThreadEnd, id })
+}
+
+pub fn Emu.module_start(mut e: Emu, uid: u32, len: u32, arg: u32, status: u32, opt: u32) -> u32 {
+    let no = e.cannot_wait()
+    if no != 0 { return no }
+    let .Some(m) = e.module(uid) else { return E_NO_MODULE }
+    if e.modules[m].phase != .Loaded { return 0x80020001 }
+    let func = e.modules[m].start
+    if func == 0 {
+        e.modules[m].phase = .Started
+        if status != 0 { e.mem.w32(status, 0) }
+        return uid
+    }
+    e.module_run(m, func, e.modules[m].start_params, opt, len, arg, Errand { thread: 0, module: uid, stop: false, status })
+}
+
+pub fn Emu.module_stop(mut e: Emu, uid: u32, len: u32, arg: u32, status: u32, opt: u32) -> u32 { e.module_end(uid, len, arg, status, opt, .None) }
+
+priv fn Emu.module_end(mut e: Emu, uid: u32, len: u32, arg: u32, status: u32, opt: u32, leave: Option<u32>) -> u32 {
+    let no = e.cannot_wait()
+    if no != 0 { return no }
+    let .Some(m) = e.module(uid) else { return E_NO_MODULE }
+    match e.modules[m].phase {
+        .Loaded => return E_NOT_STARTED
+        .Stopped => return E_STOPPED
+        .Started => {}
+    }
+    let func = e.modules[m].stop
+    if func == 0 {
+        e.modules[m].phase = .Stopped
+        return 0
+    }
+    e.module_run(m, func, e.modules[m].stop_params, opt, len, arg, Errand { thread: 0, module: uid, stop: true, status, leave })
+}
+
+/// Thread `uid` ends with `v`. If it ran a module's function: what the thread that waits for that gets.
+pub fn Emu.module_ran(mut e: Emu, uid: u32, v: u32) -> Option<u32> {
+    let .Some(k) = e.errands.find_index({ x => x.thread == uid }) else { return .None }
+    let w = e.errands[k]
+    let _ = try e.errands.remove(k)
+    let .Some(m) = e.module(w.module) else { return .None }
+    if w.status != 0 { e.mem.w32(w.status, v) }
+    if !w.stop {
+        if v == 0 {
+            e.modules[m].phase = .Started
+            return .Some(w.module)
+        }
+        // It does not want to stay, for which 1 is the polite way.
+        e.module_drop(m)
+        return .Some(if v == 1 { 0 } else { v })
+    }
+    if w.leave is .Some(code) {
+        if v != 0 { return .Some(if v == 1 { E_NO_STOP } else { E_NO_REMOVE }) }
+        e.module_drop(m)
+        for i in e.waiters(uid) {
+            let me = e.threads[i].uid
+            e.end_thread(i, code, code)
+            e.drop_thread(me)
+        }
+        return .Some(0)
+    }
+    if v == 0 { e.modules[m].phase = .Stopped }
+    .Some(if v == 1 { E_NO_STOP } else { v })
+}
+
+/// `sceKernelSelfStopUnloadModule` and the like: the caller's own module goes away, and the caller with it.
+pub fn Emu.module_leave(mut e: Emu, code: u32, len: u32, arg: u32, status: u32, opt: u32, whole: bool) -> Option<u32> {
+    if status >> 31 == 1 { return .Some(0x800200d3) }
+    let m = e.module_at(e.cpu.r[31]) ?? 0
+    if m == 0 || !whole && e.modules.len() < 2 {
+        // The program itself.
+        e.exited = true
+        return .None
+    }
+    let code = exit_code(code)
+    let uid = e.modules[m].uid
+    let r = e.module_end(uid, len, arg, status, opt, .Some(code))
+    if r != 0 || e.cur == 0 { return .Some(r) }
+    // It had nothing to stop.
+    if e.module(uid) is .Some(k) { e.module_drop(k) }
+    let me = e.cur
+    e.end_thread(e.me(), code, code)
+    e.drop_thread(me)
+    .None
+}
+
+pub fn Emu.module_unload(mut e: Emu, uid: u32) -> u32 {
+    if e.in_intr { return E_CONTEXT }
+    let .Some(m) = e.module(uid) else { return E_NO_MODULE }
+    if e.modules[m].phase == .Started { return E_NO_REMOVE }
+    e.module_drop(m)
+    e.slowly(uid, 300)
+}
+
+/// Takes module `m` out of memory, which the kernel then fills with `break` instructions and ones.
+@overflow(wrap)
+priv fn Emu.module_drop(mut e: Emu, m: u64) {
+    let (uid, base, size, text) = (e.modules[m].uid, e.modules[m].base, e.modules[m].size, e.modules[m].text)
+    if size != 0 {
+        for i in 0..(text + 3) / 4 { e.mem.w32(base + i * 4, 0x0000004d) }
+        if size > text { e.mem.fill(base + ((text + 3) & 0xfffffffc), 0xff, size - ((text + 3) & 0xfffffffc)) }
+        // Others may not call it any more, and its own calls are gone.
+        for i in 0..e.imports.len() { if e.imports[i].2 >= base && e.imports[i].2 < base + size { e.imports[i].2 = 0 } }
+        for x in e.exports.clone() { if x.2 == uid { for i in 0..e.imports.len() { if e.imports[i].1 == x.0 && e.imports[i].2 != 0 {
+            let stub = e.imports[i].2
+            e.mem.w32(stub, 0x03e00008) // jr $ra
+            e.mem.w32(stub + 4, sys_op(i.to_u32()))
+        } } } }
+        e.exports.retain { x => x.2 != uid }
+    }
+    let _ = e.free_named(uid)
+    let _ = try e.modules.remove(m)
+}
+
+/// `sceKernelQueryModuleInfo`
+@overflow(wrap)
+pub fn Emu.module_query(mut e: Emu, uid: u32, at: u32) -> u32 {
+    if at == 0 || at >> 31 == 1 { return 0x800200d3 }
+    let .Some(k) = e.module(uid) else { return E_NO_MODULE }
+    let size = e.mem.r32(at)
+    if e.sdk_version >= 0x03000000 && size != 0x40 && size != 0x60 { return 0x800201bc }
+    let m: view Module = e.modules[k]
+    let (n, base, span, entry, gp, text, data, bss, attr, version, name) =
+        (m.segments, m.base, m.size, m.entry, m.gp, m.text, m.data, m.bss, m.attr, m.version, m.name.clone())
+    e.mem.fill(at + 4, 0, 60)
+    e.mem.w8(at + 4, n)
+    // shortcut: one segment stands for all; tell them apart when a program looks at the others.
+    e.mem.w32(at + 8, base)
+    e.mem.w32(at + 24, span)
+    let w: [u32; 6] = [if entry == 0 { 0xffffffff } else { entry }, gp, base, text, data, bss]
+    for i in 0u32..6 { e.mem.w32(at + 40 + i * 4, w[i.to_u64()]) }
+    if size == 0x60 {
+        e.mem.w16(at + 64, attr)
+        e.mem.w16(at + 66, version)
+        e.mem.put_str(at + 68, name, 28)
+    }
+    0
+}
+
+/// `sceKernelGetModuleIdList`: `size` is in bytes.
+@overflow(wrap)
+pub fn Emu.module_ids(mut e: Emu, at: u32, size: u32, count: u32) -> u32 {
+    if at == 0 || (at | size | count) >> 31 == 1 || count == 0 { return 0x800200d3 }
+    let n = std.num.min(e.modules.len().to_u32(), (size + 3) / 4)
+    for i in 0..n { e.mem.w32(at + i * 4, e.modules[i.to_u64()].uid) }
+    e.mem.w32(count, e.modules.len().to_u32())
+    0
+}

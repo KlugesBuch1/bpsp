@@ -359,24 +359,42 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
             e.exited = true
             return .None
         }
-        0xd675ebb8 | 0xcc1d3699 | 0x8f2df740 => { // sceKernelSelfStopUnloadModule, sceKernelStopUnloadSelfModule, sceKernelStopUnloadSelfModuleWithStatus
-            e.exited = true
-            return .None
-        }
+        0xd675ebb8 => return e.module_leave(a0, a1, a2, 0, 0, false) // sceKernelSelfStopUnloadModule
+        0xcc1d3699 => return e.module_leave(0, a0, a1, a2, a3, true) // sceKernelStopUnloadSelfModule
+        0x8f2df740 => return e.module_leave(a0, a1, a2, a3, t0, true) // sceKernelStopUnloadSelfModuleWithStatus
         0xbd2f1094 => { // sceKernelLoadExec
-            let path = e.mem.cstr(a0, 255)
-            e.warn("The program asked to start $path")
+            let path = e.io.resolve(e.mem.cstr(a0, 255))
+            if e.io.find(path) is .None && e.io.on_disc(path) is .None {
+                e.warn("Not found: $path")
+                return .Some(0x80010002)
+            }
+            // Size, length of the arguments, where they are, a key.
+            let (n, at) = if a1 == 0 { (0u32, 0u32) } else { (e.mem.r32(a1.wrapping_add(4)), e.mem.r32(a1.wrapping_add(8))) }
+            e.next = .Some((path, e.mem.bytes(at, std.num.min(n, 4096)).to_vec()))
             e.exited = true
             return .None
         }
         0x4ac57943 => 0 // sceKernelRegisterExitCallback
-        0x977de386 => e.sys_load_module() // sceKernelLoadModule
-        0x50f0c1ec => return e.sys_start_module() // sceKernelStartModule
-        0xd1ff982a => 0 // sceKernelStopModule
-        0x2e0911aa => e.sys_unload_module() // sceKernelUnloadModule
+        0x977de386 => e.module_load(e.mem.cstr(a0, 1023), a2) // sceKernelLoadModule
+        0xb7f46618 => { // sceKernelLoadModuleByID
+            let .Some(h) = e.io.handle(a0) else { return .Some(0x80020323) }
+            e.module_load(e.io.open[h].path.clone(), a2)
+        }
+        0x50f0c1ec => e.module_start(a0, a1, a2, a3, t0) // sceKernelStartModule
+        0xd1ff982a => e.module_stop(a0, a1, a2, a3, t0) // sceKernelStopModule
+        0x2e0911aa => e.module_unload(a0) // sceKernelUnloadModule
+        0x748cbed9 => e.module_query(a0, a1) // sceKernelQueryModuleInfo
+        0x644395e2 => e.module_ids(a0, a1, a2) // sceKernelGetModuleIdList
+        0xd2fbc957 => { // sceKernelGetModuleGPByAddress
+            if a0 >> 31 == 1 || a1 == 0 || a1 >> 31 == 1 { return .Some(0x800200d3) }
+            let .Some(m) = e.module_at(a0) else { return .Some(0x8002012e) }
+            e.mem.w32(a1, e.modules[m].gp)
+            0
+        }
         0xd8b73127 | 0xf0a26395 => { // sceKernelGetModuleIdByAddress, sceKernelGetModuleId
             let at = if nid == 0xf0a26395 { e.cpu.r[31] } else { a0 } // sceKernelGetModuleId
-            for m in e.modules { if at >= m.base && at < m.base + m.size { return .Some(m.uid) } }
+            if at >> 31 == 1 { return .Some(0x800200d3) }
+            if e.module_at(at) is .Some(m) { return .Some(e.modules[m].uid) }
             0x8002012e
         }
 
