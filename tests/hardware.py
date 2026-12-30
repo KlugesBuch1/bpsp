@@ -16,7 +16,8 @@ SUITE = HERE / "pspautotests"
 COMMIT = "59f23c0475926067c3605a05d9e58ec7d13904f8"
 FOLDERS = "cpu threads gpu display ctrl intr io rtc string sysmem misc malloc loader dmac hle".split()
 # Counted on their own, so that the first score stays comparable.
-MORE = "utility".split()
+MORE = "utility umd".split()
+DISC = SUITE / "tests/umd/raw_access/raw_access.iso"
 EXE = next((p for p in (HERE.parent / "bpsp.exe", HERE.parent / "bpsp") if p.is_file()), None)
 
 
@@ -34,8 +35,10 @@ def lines(data):
 
 
 def same(prx):
+    # These were recorded with a disc in the drive.
+    disc = ["--disc", DISC] if "umd" in prx.parts else []
     try:
-        r = subprocess.run([EXE, prx, "--frames", "1200"], capture_output=True, timeout=60)
+        r = subprocess.run([EXE, prx, "--frames", "1200", *disc], capture_output=True, timeout=60)
     except subprocess.TimeoutExpired:
         return False
     return lines(r.stdout) == lines(prx.with_suffix(".expected").read_bytes())
