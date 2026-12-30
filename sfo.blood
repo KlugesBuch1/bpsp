@@ -1,0 +1,81 @@
+/// PARAM.SFO: the names, titles and flags that go with a save or a disc.
+namespace bpsp
+
+pub const SFO_BYTES: u32 = 0x0004
+pub const SFO_TEXT: u32 = 0x0204
+pub const SFO_NUMBER: u32 = 0x0404
+
+pub struct SfoField {
+    pub name: str
+    pub kind: u32
+    /// The size the file keeps for the value.
+    pub room: u32
+    pub data: Vec<u8>
+}
+
+/// The fields of the file `d`; empty if it is not one. Fields that point outside are left out.
+@overflow(wrap)
+pub fn parse_sfo(d: [u8]) -> Vec<SfoField> {
+    let v: Vec<SfoField> = []
+    if u32_at(d, 0) != 0x46535000 { return v }
+    let names = u32_at(d, 8).to_u64()
+    let values = u32_at(d, 12).to_u64()
+    for i in 0..std.num.min(u32_at(d, 16), 1024).to_u64() {
+        let at = 20 + i * 16
+        let from = names + u16_at(d, at).to_u64()
+        let len = u32_at(d, at + 4)
+        let to = values + u32_at(d, at + 12).to_u64()
+        if from >= d.len() || to + len.to_u64() > d.len() { continue }
+        let end = from
+        while end < d.len() && d[end] != 0 { end += 1 }
+        v.push(SfoField {
+            name: std.text.from_utf8_lossy(d[from..end]), kind: u16_at(d, at + 2), room: std.num.max(u32_at(d, at + 8), len),
+            data: d[to..to + len.to_u64()].to_vec(),
+        })
+    }
+    v
+}
+
+/// The file holding `fields`, which have to be in the order of their names.
+@overflow(wrap)
+pub fn build_sfo(fields: Vec<SfoField>) -> Vec<u8> {
+    let names = std.bytes.Bytes.new()
+    let index = std.bytes.Bytes.new()
+    let values = std.bytes.Bytes.new()
+    for f in fields {
+        index.push_u16_le(names.len().to_u16())
+        index.push_u16_le(f.kind.to_u16())
+        index.push_u32_le(f.data.len().to_u32())
+        index.push_u32_le(f.room)
+        index.push_u32_le(values.len().to_u32())
+        names.push_str(f.name)
+        names.push_byte(0)
+        values.push_bytes(f.data)
+        for _k in f.data.len()..std.num.max(f.room.to_u64(), f.data.len()) { values.push_byte(0) }
+    }
+    while names.len() % 4 != 0 { names.push_byte(0) }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x46535000)
+    b.push_u32_le(0x101)
+    b.push_u32_le((20 + index.len()).to_u32())
+    b.push_u32_le((20 + index.len() + names.len()).to_u32())
+    b.push_u32_le(fields.len().to_u32())
+    b.push_bytes(index)
+    b.push_bytes(names)
+    b.push_bytes(values)
+    b.into_vec()
+}
+
+/// The value of field `name`, empty if there is none.
+pub fn sfo_value(fields: Vec<SfoField>, name: str) -> Vec<u8> {
+    for f in fields { if f.name == name { return f.data.clone() } }
+    []
+}
+
+/// The same as text.
+pub fn sfo_text(fields: Vec<SfoField>, name: str) -> str {
+    let v = sfo_value(fields, name)
+    let n = 0u64
+    while n < v.len() && v[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(v.view_of()[0..n])
+}

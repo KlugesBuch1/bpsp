@@ -6,6 +6,9 @@ pub struct File {
     pub data: Vec<u8>
     /// The program changed it and the host has not saved it yet.
     pub dirty: bool = false
+    /// When it was made and last changed, in microseconds since year 1.
+    pub made: u64 = 0
+    pub changed: u64 = 0
 }
 
 pub struct Open {
@@ -26,6 +29,12 @@ pub struct Io {
     pub open: Vec<Open>
     pub cwd: str
     pub next_fd: u32
+    /// The time, for new and changed files.
+    pub now: u64 = 0
+    /// Files and folders of saves that the program deleted, for the host to delete too.
+    pub gone: Vec<str> = []
+    /// Something about a save changed that should not wait.
+    pub hurry: bool = false
 }
 
 const E_NOENT: u32 = 0x80010002
@@ -83,7 +92,27 @@ pub fn Io.is_dir(io: Io, path: str) -> bool {
 pub fn Io.put(mut io: Io, path: str, move data: Vec<u8>) {
     let path = io.resolve(path)
     io.make_dirs(path)
-    if io.find(path) is .Some(i) { io.files[i].data = move data } else { io.files.push(File { path, data: move data }) }
+    if io.find(path) is .Some(i) { io.files[i].data = move data } else { io.files.push(File { path, data: move data, made: io.now, changed: io.now }) }
+}
+
+/// The same for the program: the host has to save the file.
+pub fn Io.write_file(mut io: Io, path: str, move data: Vec<u8>) {
+    io.put(path, move data)
+    if io.find(io.resolve(path)) is .Some(i) { io.touch(i) }
+    io.hurry = true
+}
+
+/// File `i` changed just now.
+priv fn Io.touch(mut io: Io, i: u64) {
+    io.files[i].dirty = true
+    io.files[i].changed = io.now
+}
+
+/// Whether the memory stick can hold a file or folder of this name.
+pub fn plain_path(path: str) -> bool {
+    let b: [u8] = path
+    for c in b { if c < 32 || c == '?' || c == '*' || c == '"' || c == '<' || c == '>' || c == '|' { return false } }
+    true
 }
 
 @overflow(wrap)
@@ -98,7 +127,7 @@ priv fn Io.make_dirs(mut io: Io, path: str) {
 
 /// The names directly inside `dir`: (name, is a directory, size).
 @overflow(wrap)
-priv fn Io.children(io: Io, dir: str) -> Vec<(str, bool, u64)> {
+pub fn Io.children(io: Io, dir: str) -> Vec<(str, bool, u64)> {
     let pre = if dir.ends_with("/") { dir.clone() } else { "$dir/" }
     let v: Vec<(str, bool, u64)> = []
     if !dir.ends_with(":/") {
@@ -125,6 +154,7 @@ pub fn Io.handle(io: Io, fd: u32) -> Option<u64> {
 @overflow(wrap)
 pub fn Io.open_file(mut io: Io, path: str, flags: u32) -> u32 {
     let path = io.resolve(path)
+    if path.starts_with("ms0:") && !plain_path(path) { return E_INVAL }
     if io.is_dir(path) { return if flags & 2 != 0 { 0x80010015 } else { E_NOENT } }
     let found = io.find(path)
     if found is .None {
@@ -133,11 +163,11 @@ pub fn Io.open_file(mut io: Io, path: str, flags: u32) -> u32 {
         while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
         let dir = if cut > 0 && part(path, 0, cut).ends_with(":/") { part(path, 0, cut) } else { part(path, 0, std.num.max(cut, 1) - 1) }
         if !io.is_dir(dir) && !path.starts_with("host") { return E_NOENT }
-        io.files.push(File { path: path.clone(), data: [], dirty: true })
+        io.files.push(File { path: path.clone(), data: [], dirty: true, made: io.now, changed: io.now })
     } else if flags & 0x0a00 == 0x0a00 { return E_EXIST }
     if flags & 0x400 != 0 && flags & 2 != 0 { if io.find(path) is .Some(i) {
         io.files[i].data.clear()
-        io.files[i].dirty = true
+        io.touch(i)
     } }
     let fd = io.next_fd
     io.next_fd += 1
@@ -169,7 +199,15 @@ pub fn Io.remove(mut io: Io, path: str) -> u32 {
     let path = io.resolve(path)
     let .Some(i) = io.find(path) else { return E_NOENT }
     let _ = try io.files.remove(i)
+    io.forget(path)
     0
+}
+
+/// Remembers that `path` is deleted, if it belongs to a save.
+priv fn Io.forget(mut io: Io, path: str) {
+    if !path.starts_with("$SAVES/") { return }
+    io.gone.push(path.clone())
+    io.hurry = true
 }
 
 @overflow(wrap)
@@ -178,6 +216,7 @@ pub fn Io.remove_dir(mut io: Io, path: str) -> u32 {
     if !io.is_dir(path) || path.ends_with(":/") { return E_NOENT }
     if io.children(path).len() > 2 { return 0x8001005a }
     io.dirs.retain { d => !same(d, path) }
+    io.forget(path)
     0
 }
 
@@ -206,6 +245,7 @@ pub fn Io.rename(mut io: Io, from: str, to: str) -> u32 {
     let .Some(i) = io.find(a) else { return E_NOENT }
     io.files[i].path = b
     io.files[i].dirty = true
+    io.forget(a)
     0
 }
 
@@ -244,7 +284,7 @@ pub fn Emu.io_write(mut e: Emu, fd: u32, at: u32, n: u32) -> u32 {
     if to + len > size { e.io.files[f].data.resize_u8(to + len, 0) }
     let _ = std.slice.copy_bytes(mut e.io.files[f].data.items.slice_mut(to, to + len), src)
     e.io.open[h].at = to + len
-    e.io.files[f].dirty = true
+    e.io.touch(f)
     n
 }
 
@@ -265,30 +305,30 @@ pub fn Emu.io_seek(mut e: Emu, fd: u32, off: i64, whence: u32) -> u64 {
     to.to_u64()
 }
 
-/// Writes a `SceIoStat`: mode, attributes, size, then times this file system does not keep.
+/// The first of January 2026.
+const OLD: u64 = 63902822400000000
+
+/// Writes a `SceIoStat`: mode, attributes, size and times. Folders all are from the same day.
 @overflow(wrap)
-priv fn Emu.put_stat(mut e: Emu, at: u32, dir: bool, size: u64) {
+priv fn Emu.put_stat(mut e: Emu, at: u32, dir: bool, size: u64, made: u64, changed: u64) {
     e.mem.fill(at, 0, 88)
     e.mem.w32(at, if dir { 0x11ff } else { 0x21ff })
     e.mem.w32(at + 4, if dir { 0x10 } else { 0x20 })
     e.mem.w64(at + 8, size)
-    for i in 0u32..3 {
-        e.mem.w16(at + 16 + i * 16, 2026)
-        e.mem.w16(at + 18 + i * 16, 1)
-        e.mem.w16(at + 20 + i * 16, 1)
-    }
+    e.put_times(at + 16, made, changed)
 }
 
 @overflow(wrap)
 pub fn Emu.io_stat(mut e: Emu, path: str, at: u32) -> u32 {
     let p = e.io.resolve(path)
     if e.io.is_dir(p) {
-        e.put_stat(at, true, 0)
+        e.put_stat(at, true, 0, OLD, OLD)
         return 0
     }
     let .Some(f) = e.io.find(p) else { return E_NOENT }
     let n = e.io.files[f].data.len()
-    e.put_stat(at, false, n)
+    let (made, changed) = (e.io.files[f].made, e.io.files[f].changed)
+    e.put_stat(at, false, n, made, changed)
     0
 }
 
@@ -301,7 +341,8 @@ pub fn Emu.io_next(mut e: Emu, fd: u32, at: u32) -> u32 {
     e.io.open[h].list = .Some(move list)
     let .Some(it) = item else { return 0 }
     let (name, dir, size) = move it
-    e.put_stat(at, dir, size)
+    let (made, changed) = if e.io.find("${e.io.open[h].path}/$name") is .Some(f) { (e.io.files[f].made, e.io.files[f].changed) } else { (OLD, OLD) }
+    e.put_stat(at, dir, size, made, changed)
     e.mem.put_str(at + 88, name, 256)
     1
 }

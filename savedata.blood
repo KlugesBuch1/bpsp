@@ -1,0 +1,452 @@
+/// `sceUtilitySavedata*`: saves are folders in ms0:/PSP/SAVEDATA with the program's files, pictures
+/// and a PARAM.SFO.
+///
+/// A PSP encrypts most of them with Sony's keys. bpsp has none and keeps the files as they are, so
+/// it cannot read those saves and a PSP cannot read these.
+namespace bpsp
+
+pub const SAVES: str = "ms0:/PSP/SAVEDATA"
+
+// Where `SceUtilitySavedataParam` keeps things.
+const P_MODE: u32 = 0x30
+const P_BIND: u32 = 0x34
+const P_GAME: u32 = 0x3c
+const P_NAME: u32 = 0x4c
+const P_LIST: u32 = 0x60
+const P_FILE: u32 = 0x64
+const P_DATA: u32 = 0x74
+const P_ROOM: u32 = 0x78
+const P_SIZE: u32 = 0x7c
+const P_TITLE: u32 = 0x80
+const P_SAVE_TITLE: u32 = 0x100
+const P_DETAIL: u32 = 0x180
+const P_PARENTAL: u32 = 0x580
+const P_PICTURES: u32 = 0x584
+const P_FOCUS: u32 = 0x5c8
+const P_FREE: u32 = 0x5d0
+const P_USED: u32 = 0x5d4
+const P_NEEDED: u32 = 0x5d8
+const P_KEY: u32 = 0x5dc
+const P_VERSION: u32 = 0x5ec
+const P_IDS: u32 = 0x5f4
+const P_FILES: u32 = 0x5f8
+const P_SIZES: u32 = 0x5fc
+
+/// The pictures and sounds of a save, in the order of their parameters.
+const PICTURES: [str; 4] = ["ICON0.PNG", "ICON1.PMF", "PIC1.PNG", "SND0.AT3"]
+/// What the file list in PARAM.SFO has room for.
+const MAX_SECURE: u64 = 99
+const CLUSTER: u32 = 0x8000
+/// Free space is counted up to here: 16 GB.
+const FREE_CLUSTERS: u32 = 0x7ffff
+const FREE_KB: u32 = 0xfffffb
+
+// The last digits of the errors. The rest says what was tried.
+const BROKEN: u32 = 6
+const NO_DATA: u32 = 7
+const BAD_PARAM: u32 = 8
+const NO_FILE: u32 = 9
+
+priv fn save_error(mode: u32, which: u32) -> u32 {
+    which + match mode {
+        0 | 2 | 4 => 0x80110300
+        1 | 3 | 5 => 0x80110380
+        6 | 7 | 9 | 10 => 0x80110340
+        8 => 0x801103c0
+        _ => 0x80110320
+    }
+}
+
+/// A parameter, 0 if the program's SDK did not know it yet.
+@overflow(wrap)
+priv fn Emu.save_param(e: Emu, p: u32, at: u32) -> u32 { if at + 4 <= e.mem.r32(p) { e.mem.r32(p + at) } else { 0 } }
+
+/// Does what the parameters at `p` ask for and answers the result.
+@overflow(wrap)
+pub fn Emu.savedata(mut e: Emu, p: u32) -> u32 {
+    let mode = e.mem.r32(p + P_MODE)
+    if mode >= 4 && mode <= 6 {
+        let .Some(name) = e.pick_save(p, mode) else { return save_error(mode, NO_DATA) }
+        e.mem.put_str(p + P_NAME, name, 20)
+    }
+    let dir = e.save_dir(p + P_GAME, p + P_NAME)
+    match mode {
+        0 | 2 | 4 | 15 | 16 => e.save_load(p, mode, dir)
+        1 | 3 | 5 | 13 | 14 | 17 | 18 => e.save_store(p, mode, dir)
+        6 | 7 | 9 | 10 | 21 => {
+            if !e.io.is_dir(dir) { return save_error(mode, NO_DATA) }
+            e.save_drop(dir)
+            // The lists stay open after a deletion, until they are empty or closed.
+            if mode == 7 { 1 } else if mode == 6 && e.pick_save(p, mode) is .None { save_error(mode, NO_DATA) } else { 0 }
+        }
+        19 | 20 => e.save_erase(p, mode, dir)
+        8 => e.save_sizes(p)
+        11 => e.save_list(p)
+        12 => e.save_files(p, dir)
+        22 => e.save_room(p, dir)
+        _ => save_error(mode, BAD_PARAM)
+    }
+}
+
+/// The folder of a save from the addresses of the game's and the save's names.
+@overflow(wrap)
+priv fn Emu.save_dir(e: Emu, game: u32, name: u32) -> str { "$SAVES/${e.mem.cstr(game, 13)}${e.mem.cstr(name, 20)}" }
+
+/// The save the list dialogs pick: the one asked for or the first that suits. To save, any name on
+/// the list suits.
+@overflow(wrap)
+priv fn Emu.pick_save(e: Emu, p: u32, mode: u32) -> Option<str> {
+    let names: Vec<str> = [e.mem.cstr(p + P_NAME, 20)]
+    let list = e.mem.r32(p + P_LIST)
+    if list != 0 { for i in 0u32..4096 {
+        let name = e.mem.cstr(list + i * 20, 20)
+        if name == "" { break }
+        names.push(name)
+    } }
+    let game = e.mem.cstr(p + P_GAME, 13)
+    for i in 0..names.len() {
+        if mode == 5 && (i > 0 || (names[0] != "" && names[0] != "<>")) { return .Some(names[i].clone()) }
+        if mode != 5 && e.io.is_dir("$SAVES/$game${names[i]}") { return .Some(names[i].clone()) }
+    }
+    if mode == 5 { .Some("") } else { .None }
+}
+
+/// How the files of a save are protected: 1, 3 or 5. `.None` if the program asks for something else.
+@overflow(wrap)
+priv fn Emu.save_version(e: Emu, p: u32) -> Option<u32> {
+    // Without a key there is only the first way.
+    if e.mem.r32(p) < P_VERSION + 4 { return .Some(1) }
+    let v = e.mem.r32(p + P_VERSION)
+    let newest = if e.sdk_version >= 0x03000000 { 5u32 } else { 3 }
+    let keyed = false
+    for i in 0u32..4 { keyed = keyed || e.mem.r32(p + P_KEY + i * 4) != 0 }
+    if v == 1 { return .Some(1) }
+    if !keyed { return .None }
+    match v {
+        0 => .Some(newest)
+        2 => .Some(3)
+        3 => .Some(if newest == 5 { 5 } else { 1 })
+        _ => .None
+    }
+}
+
+/// What PARAM.SFO calls each version.
+priv fn version_flag(v: u32) -> u8 {
+    match v {
+        1 => 0x01
+        3 => 0x21
+        _ => 0x41
+    }
+}
+
+/// The fields of the save in `dir`, `.None` if its PARAM.SFO is missing or damaged.
+priv fn Emu.save_info(e: Emu, dir: str) -> Option<Vec<SfoField>> {
+    let .Some(f) = e.io.find("$dir/PARAM.SFO") else { return .None }
+    let v = parse_sfo(e.io.files[f].data)
+    if v.is_empty() { .None } else { .Some(move v) }
+}
+
+/// Where file `name` stands in the list of protected files.
+@overflow(wrap)
+priv fn secure_entry(list: [u8], name: str) -> Option<u64> {
+    let want: [u8] = name
+    for i in 0..list.len() / 32 {
+        let n = 0u64
+        while n < 13 && list[i * 32 + n] != 0 { n += 1 }
+        if n > 0 && std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(list[i * 32..i * 32 + n]), std.text.from_utf8_lossy(want)) { return .Some(i * 32) }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn Emu.save_load(mut e: Emu, p: u32, mode: u32, dir: str) -> u32 {
+    let checked = mode != 16
+    let version = e.save_version(p)
+    if checked && version is .None { return save_error(mode, BAD_PARAM) }
+    if !e.io.is_dir(dir) { return save_error(mode, NO_DATA) }
+    let .Some(info) = e.save_info(dir) else { return save_error(mode, BROKEN) }
+    let file = e.mem.cstr(p + P_FILE, 13)
+    if file != "" {
+        let .Some(f) = e.io.find("$dir/$file") else { return save_error(mode, NO_FILE) }
+        let list = sfo_value(info, "SAVEDATA_FILE_LIST")
+        if secure_entry(list, file) is .Some(at) {
+            // bpsp leaves the hash of a file empty, so this one is encrypted.
+            for i in 13u64..29 { if list[at + i] != 0 {
+                e.warn("The save in $dir comes from a PSP and is encrypted. bpsp cannot read it.")
+                return save_error(mode, BROKEN)
+            } }
+            let flags = sfo_value(info, "SAVEDATA_PARAMS")
+            let same = flags.len() > 0 && flags[0] == version_flag(version ?? 0)
+            if !checked || !same { return save_error(mode, BROKEN) }
+        }
+        let n = std.num.min(e.io.files[f].data.len(), e.mem.r32(p + P_ROOM).to_u64())
+        e.mem.write(e.mem.r32(p + P_DATA), e.io.files[f].data.view_of()[0..n])
+        e.mem.w32(p + P_SIZE, n.to_u32())
+    }
+    if mode <= 4 {
+        e.mem.put_str(p + P_TITLE, sfo_text(info, "TITLE"), 128)
+        e.mem.put_str(p + P_SAVE_TITLE, sfo_text(info, "SAVEDATA_TITLE"), 128)
+        e.mem.put_str(p + P_DETAIL, sfo_text(info, "SAVEDATA_DETAIL"), 1024)
+        e.mem.w8(p + P_PARENTAL, u32_at(sfo_value(info, "PARENTAL_LEVEL"), 0))
+        for i in 0u32..4 {
+            let at = p + P_PICTURES + i * 16
+            let .Some(f) = e.io.find("$dir/${PICTURES[i.to_u64()]}") else { continue }
+            if e.mem.r32(at) == 0 { continue }
+            let n = std.num.min(e.io.files[f].data.len(), e.mem.r32(at + 4).to_u64())
+            e.mem.write(e.mem.r32(at), e.io.files[f].data.view_of()[0..n])
+            e.mem.w32(at + 8, n.to_u32())
+        }
+    }
+    0
+}
+
+/// A text of PARAM.SFO: what it was, or else what the parameters say.
+@overflow(wrap)
+priv fn Emu.save_text(e: Emu, old: Vec<SfoField>, name: str, at: u32, room: u32) -> SfoField {
+    let v = sfo_value(old, name)
+    if old.is_empty() {
+        v = std.bytes.of_str(e.mem.cstr(at, room - 1))
+        v.push(0)
+    }
+    SfoField { name: name.clone(), kind: SFO_TEXT, room, data: v }
+}
+
+@overflow(wrap)
+priv fn Emu.save_store(mut e: Emu, p: u32, mode: u32, dir: str) -> u32 {
+    let secure = mode != 14 && mode != 18
+    let version = e.save_version(p)
+    if secure && version is .None { return save_error(mode, BAD_PARAM) }
+    if !plain_path(dir) { return save_error(mode, BAD_PARAM) }
+    let file = e.mem.cstr(p + P_FILE, 13)
+    if file.contains("/") || !plain_path(file) || is_system(file) { return save_error(mode, BAD_PARAM) }
+    let old = e.save_info(dir)
+    // These two only change what is there.
+    let update = mode == 17 || mode == 18
+    if update && !e.io.is_dir(dir) { return save_error(mode, NO_DATA) }
+    if update && old is .None { return save_error(mode, BROKEN) }
+    let old = old ?? []
+    let _ = e.io.make_dir(dir)
+
+    let list = sfo_value(old, "SAVEDATA_FILE_LIST")
+    list.resize_u8(MAX_SECURE * 32, 0)
+    let flags = sfo_value(old, "SAVEDATA_PARAMS")
+    flags.resize_u8(128, 0)
+    if file != "" {
+        if secure_entry(list, file) is .Some(at) { for i in 0u64..32 { list[at + i] = 0 } }
+        if secure {
+            let at = 0u64
+            while at < list.len() && list[at] != 0 { at += 32 }
+            if at == list.len() { return save_error(mode, BAD_PARAM) }
+            let name: [u8] = file
+            for i in 0..name.len() { list[at + i] = name[i] }
+        }
+        let data = e.mem.bytes(e.mem.r32(p + P_DATA), e.mem.r32(p + P_SIZE)).to_vec()
+        e.io.write_file("$dir/$file", move data)
+    }
+    if secure { flags[0] = version_flag(version ?? 0) }
+    if !update {
+        for i in 0u32..4 {
+            let at = p + P_PICTURES + i * 16
+            if e.mem.r32(at) == 0 || e.mem.r32(at + 8) == 0 { continue }
+            let data = e.mem.bytes(e.mem.r32(at), e.mem.r32(at + 8)).to_vec()
+            e.io.write_file("$dir/${PICTURES[i.to_u64()]}", move data)
+        }
+    }
+
+    let old = if update { move old } else { [] }
+    let level: Vec<u8> = if update { sfo_value(old, "PARENTAL_LEVEL") } else { [e.mem.r8(p + P_PARENTAL).to_u8(), 0, 0, 0] }
+    let folder = std.bytes.of_str(part(dir, SAVES.len() + 1, dir.len()))
+    folder.push(0)
+    let fields: Vec<SfoField> = [
+        SfoField { name: "CATEGORY", kind: SFO_TEXT, room: 4, data: b"MS\0".to_vec() },
+        SfoField { name: "PARENTAL_LEVEL", kind: SFO_NUMBER, room: 4, data: level },
+        e.save_text(old, "SAVEDATA_DETAIL", p + P_DETAIL, 1024),
+        SfoField { name: "SAVEDATA_DIRECTORY", kind: SFO_TEXT, room: 64, data: folder },
+        SfoField { name: "SAVEDATA_FILE_LIST", kind: SFO_BYTES, room: 3168, data: list },
+        SfoField { name: "SAVEDATA_PARAMS", kind: SFO_BYTES, room: 128, data: flags },
+        e.save_text(old, "SAVEDATA_TITLE", p + P_SAVE_TITLE, 128),
+        e.save_text(old, "TITLE", p + P_TITLE, 128),
+    ]
+    // Last, so that a save whose files did not all make it to the disk is not taken for a good one.
+    e.io.write_file("$dir/PARAM.SFO", build_sfo(fields))
+    0
+}
+
+/// Deletes a save's folder.
+priv fn Emu.save_drop(mut e: Emu, dir: str) {
+    for c in e.io.children(dir) { if !c.1 { let _ = e.io.remove("$dir/${c.0}") } }
+    let _ = e.io.remove_dir(dir)
+}
+
+@overflow(wrap)
+priv fn Emu.save_erase(mut e: Emu, p: u32, mode: u32, dir: str) -> u32 {
+    if !e.io.is_dir(dir) { return save_error(mode, NO_DATA) }
+    let .Some(info) = e.save_info(dir) else { return save_error(mode, BROKEN) }
+    let file = e.mem.cstr(p + P_FILE, 13)
+    if file == "" { return 0 }
+    if is_system(file) || e.io.remove("$dir/$file") != 0 { return save_error(mode, NO_FILE) }
+    for f in mut info {
+        if f.name == "SAVEDATA_FILE_LIST" { if secure_entry(f.data, file) is .Some(at) { for i in 0u64..32 { f.data[at + i] = 0 } } }
+    }
+    e.io.write_file("$dir/PARAM.SFO", build_sfo(info))
+    0
+}
+
+/// Files the dialog writes itself.
+priv fn is_system(name: str) -> bool {
+    for s in PICTURES { if std.text.eq_ignore_ascii_case(s, name) { return true } }
+    std.text.eq_ignore_ascii_case(name, "PARAM.SFO")
+}
+
+/// Kilobytes as the dialogs write them, into eight bytes.
+priv fn Emu.put_space(mut e: Emu, at: u32, kb: u32) {
+    e.mem.put_str(at, if kb < 1024 { "$kb KB" } else if kb < 1048576 { "${kb / 1024} MB" } else { "${kb / 1048576} GB" }, 8)
+}
+
+/// Clusters, kilobytes and text, twice over.
+@overflow(wrap)
+priv fn Emu.put_used(mut e: Emu, at: u32, clusters: u32) {
+    let kb = clusters * (CLUSTER / 1024)
+    e.mem.w32(at, clusters)
+    e.mem.w32(at + 4, kb)
+    e.put_space(at + 8, kb)
+    e.mem.w32(at + 16, kb)
+    e.put_space(at + 20, kb)
+}
+
+@overflow(wrap)
+priv fn clusters(bytes: u64) -> u32 { ((bytes + CLUSTER.to_u64() - 1) / CLUSTER.to_u64()).to_u32() }
+
+/// The clusters of a folder's files and of the folder itself.
+@overflow(wrap)
+priv fn Emu.dir_clusters(e: Emu, dir: str) -> u32 {
+    let n = 1u32
+    for c in e.io.children(dir) { if !c.1 { n += clusters(c.2) } }
+    n
+}
+
+@overflow(wrap)
+priv fn Emu.save_sizes(mut e: Emu, p: u32) -> u32 {
+    let free = e.save_param(p, P_FREE)
+    if free != 0 {
+        e.mem.w32(free, CLUSTER)
+        e.mem.w32(free + 4, FREE_CLUSTERS)
+        e.mem.w32(free + 8, FREE_KB)
+        e.put_space(free + 12, FREE_KB)
+    }
+    let needed = e.save_param(p, P_NEEDED)
+    if needed != 0 {
+        // The folder, PARAM.SFO, the data and what protects it, and the pictures.
+        let n = 2 + clusters(e.mem.r32(p + P_SIZE).to_u64() + 16)
+        for i in 0u32..4 { n += clusters(e.mem.r32(p + P_PICTURES + i * 16 + 8).to_u64()) }
+        e.put_used(needed, n)
+    }
+    let used = e.save_param(p, P_USED)
+    if used != 0 {
+        let dir = e.save_dir(used, used + 16)
+        if !e.io.is_dir(dir) { return save_error(8, NO_DATA) }
+        let n = e.dir_clusters(dir)
+        e.put_used(used + 36, n)
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn Emu.save_room(mut e: Emu, p: u32, dir: str) -> u32 {
+    let at = e.save_param(p, P_SIZES)
+    if at == 0 { return save_error(22, BAD_PARAM) }
+    e.mem.w32(at + 16, CLUSTER)
+    e.mem.w32(at + 20, FREE_CLUSTERS)
+    e.mem.w32(at + 24, FREE_KB)
+    e.put_space(at + 28, FREE_KB)
+    // What is missing stays empty: there is always room.
+    if e.io.is_dir(dir) { 0 } else { save_error(22, NO_DATA) }
+}
+
+/// Whether `s` matches `pattern`, in which `?` is any character and `*` any number of them.
+@overflow(wrap)
+pub fn wild(pattern: [u8], s: [u8]) -> bool {
+    let (p, i) = (0u64, 0u64)
+    let star: Option<(u64, u64)> = .None
+    while i < s.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = .Some((p, i))
+            p += 1
+        } else if p < pattern.len() && (pattern[p] == '?' || std.text.ascii_lower(pattern[p]) == std.text.ascii_lower(s[i])) {
+            p += 1
+            i += 1
+        } else if star is .Some(at) {
+            star = .Some((at.0, at.1 + 1))
+            p = at.0 + 1
+            i = at.1 + 1
+        } else { return false }
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
+}
+
+/// Three times as calendar dates: made, last read and changed.
+@overflow(wrap)
+pub fn Emu.put_times(mut e: Emu, at: u32, made: u64, changed: u64) {
+    // The stick keeps full seconds, only the day of the last access, and even seconds for changes.
+    e.put_date(at, made / 1000000 * 1000000)
+    e.put_date(at + 16, changed / 86400000000 * 86400000000)
+    e.put_date(at + 32, changed / 2000000 * 2000000)
+}
+
+@overflow(wrap)
+priv fn Emu.save_list(mut e: Emu, p: u32) -> u32 {
+    let at = e.save_param(p, P_IDS)
+    if at == 0 { return save_error(11, BAD_PARAM) }
+    let game = e.mem.cstr(p + P_GAME, 13)
+    let name = e.mem.cstr(p + P_NAME, 20)
+    let pattern = if name == "<>" { "*" } else { name }
+    let max = e.mem.r32(at)
+    let to = e.mem.r32(at + 8)
+    let n = 0u32
+    for c in e.io.children(SAVES) {
+        if n >= max { break }
+        if !c.1 || !c.0.starts_with(game) { continue }
+        let rest = part(c.0, game.len(), c.0.len())
+        if !wild(pattern, rest) { continue }
+        let .Some(f) = e.io.find("$SAVES/${c.0}/PARAM.SFO") else { continue }
+        let (made, changed) = (e.io.files[f].made, e.io.files[f].changed)
+        let q = to + n * 72
+        e.mem.w32(q, 0x11ff)
+        e.put_times(q + 4, made, changed)
+        e.mem.put_str(q + 52, rest, 20)
+        n += 1
+    }
+    e.mem.w32(at + 4, n)
+    0
+}
+
+@overflow(wrap)
+priv fn Emu.save_files(mut e: Emu, p: u32, dir: str) -> u32 {
+    let at = e.save_param(p, P_FILES)
+    if at == 0 { return save_error(12, BAD_PARAM) }
+    if !e.io.is_dir(dir) { return save_error(12, NO_DATA) }
+    let .Some(info) = e.save_info(dir) else { return save_error(12, BROKEN) }
+    let list = sfo_value(info, "SAVEDATA_FILE_LIST")
+    // Protected files, plain ones and the dialog's own.
+    let n: [u32; 3] = [0, 0, 0]
+    for c in e.io.children(dir) {
+        if c.1 { continue }
+        let kind = if is_system(c.0) { 2u64 } else if secure_entry(list, c.0) is .Some(_) { 0 } else { 1 }
+        let k = kind.to_u32() * 4
+        let to = e.mem.r32(at + 24 + k)
+        let .Some(f) = e.io.find("$dir/${c.0}") else { continue }
+        if to == 0 || n[kind] >= e.mem.r32(at + k) { continue }
+        let (made, changed) = (e.io.files[f].made, e.io.files[f].changed)
+        let q = to + n[kind] * 80
+        e.mem.w32(q, 0x21ff)
+        e.mem.w64(q + 8, c.2)
+        e.put_times(q + 16, made, changed)
+        e.mem.put_str(q + 64, c.0, 16)
+        n[kind] += 1
+    }
+    for k in 0u32..3 { e.mem.w32(at + 12 + k * 4, n[k.to_u64()]) }
+    // The save belongs to this PSP.
+    e.mem.w32(p + P_BIND, 1021)
+    0
+}

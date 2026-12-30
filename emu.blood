@@ -36,7 +36,7 @@ pub const E_COUNT: u32 = 0x800201bd
 
 /// What a thread waits for.
 @derive(Copy, Eq)
-pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio }
+pub enum On { Nothing, Sleep, Delay, Sema, Flag, Mbx, Vpl, Fpl, Pipe, ThreadEnd, Mutex, LwMutex, Vblank, Audio, Io }
 
 @derive(Copy)
 pub struct Wait {
@@ -190,7 +190,7 @@ pub struct Emu {
     pub ctrl_cycle: u32 = 0
     /// Microseconds from the RTC's epoch, year 1, to power-on.
     pub epoch: u64 = 63835596800000000
-    pub dialog: u32 = 0
+    pub dialog: Dialog = Dialog {}
     pub sdk_version: u32 = 0
     pub exited: bool = false
     /// Why the program died, for the user.
@@ -365,6 +365,13 @@ pub fn Emu.wait_on(mut e: Emu, w: Wait) -> u32 {
 @overflow(wrap)
 pub fn Emu.sleep_for(mut e: Emu, on: On, cycles: u64, cb: bool) -> u32 {
     e.wait_on(Wait { on, until: e.now + cycles, cb })
+}
+
+/// Answers `r` after `us` microseconds, in which other threads run. At once if the caller may not wait.
+@overflow(wrap)
+pub fn Emu.slowly(mut e: Emu, r: u32, us: u64) -> u32 {
+    if e.cannot_wait() != 0 { return r }
+    e.wait_on(Wait { on: .Io, b: r, until: e.now + us * CLOCK_MHZ })
 }
 
 /// Ends thread `i`'s wait with result `r`.
@@ -647,7 +654,7 @@ priv fn Emu.events(mut e: Emu) {
     for i in 0..e.threads.len() {
         if e.threads[i].state != .Waiting || e.threads[i].wait.until > e.now { continue }
         let on = e.threads[i].wait.on
-        let r = if on is .Delay | .Audio { e.threads[i].wait.b } else { E_TIMEOUT }
+        let r = if on is .Delay | .Audio | .Io { e.threads[i].wait.b } else { E_TIMEOUT }
         e.wake(i, r)
     }
     for k in 0..e.objs.len() {

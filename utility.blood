@@ -1,0 +1,123 @@
+/// The dialogs programs borrow from the system. One at a time opens, runs while the program calls
+/// its update function, and closes.
+namespace bpsp
+
+@derive(Copy, Eq)
+pub enum DialogKind { Nothing, Message, Save, Keyboard, Network, Share, Browser, Screenshot, Install, SignIn }
+
+@derive(Copy)
+pub struct Dialog {
+    /// The last one that opened: only its own calls work, even once it is closed.
+    pub kind: DialogKind = .Nothing
+    /// 0 closed, 1 opening, 2 running, 3 finished, 4 closing.
+    pub state: u32 = 0
+    /// When it is open or closed, in cycles.
+    pub at: u64 = 0
+    /// Its parameters in guest memory.
+    pub params: u32 = 0
+    pub updates: u32 = 0
+    pub aborted: bool = false
+}
+
+const E_STATUS: u32 = 0x80110001
+const E_PARAM_SIZE: u32 = 0x80110004
+const E_WRONG_DIALOG: u32 = 0x80110005
+/// Shorter than on a PSP, which loads the dialog from its flash first.
+const OPEN_US: u64 = 30000
+const CLOSE_US: u64 = 20000
+const CLOSE_SAVE_US: u64 = 1500
+/// A dialog fades in and out over this many updates.
+const FADE: u32 = 8
+/// Without a window nobody can answer: after this many updates the answer is yes.
+const PATIENCE: u32 = 60
+
+/// The sizes of parameters that SDK versions use.
+priv fn dialog_sizes(k: DialogKind) -> Vec<u32> {
+    match k {
+        .Nothing => []
+        .Message => [0x23c, 0x244, 0x2c4]
+        .Save => [0x5c8, 0x5dc, 0x600]
+        .Keyboard => [0x40, 0x44]
+        .Network => [0x38, 0x40, 0x44]
+        .Share => [0x50, 0x54, 0x64]
+        .Browser => [0x70, 0x78, 0x80, 0x98, 0xa4, 0xa8]
+        .Screenshot => [0x1b4, 0x3a0, 0x3a4]
+        .Install => [0x590, 0x598]
+        .SignIn => [0x40]
+    }
+}
+
+/// Lets the dialog open or close if it is time.
+@overflow(wrap)
+priv fn Emu.dialog_step(mut e: Emu) {
+    if e.now < e.dialog.at { return }
+    if e.dialog.state == 1 {
+        e.dialog.state = 2
+        if e.dialog.kind is .Message { e.mem.w32(e.dialog.params + 48, 0) }
+    }
+    if e.dialog.state == 4 { e.dialog.state = 0 }
+}
+
+@overflow(wrap)
+pub fn Emu.dialog_start(mut e: Emu, kind: DialogKind) -> u32 {
+    let at = e.a(0)
+    e.dialog_step()
+    // The browser does not mind the others, but there is none here: it always lacks memory.
+    let browser = kind is .Browser
+    if e.dialog.state != 0 && !browser { return E_STATUS }
+    if !dialog_sizes(kind).contains(e.mem.r32(at)) { return E_PARAM_SIZE }
+    if browser { return 0x800200d9 }
+    e.dialog = Dialog { kind, state: 1, at: e.now + OPEN_US * CLOCK_MHZ, params: at }
+    0
+}
+
+pub fn Emu.dialog_status(mut e: Emu, kind: DialogKind) -> u32 {
+    if e.dialog.kind != kind { return E_WRONG_DIALOG }
+    e.dialog_step()
+    e.dialog.state
+}
+
+@overflow(wrap)
+pub fn Emu.dialog_update(mut e: Emu, kind: DialogKind) -> u32 {
+    if e.dialog_status(kind) != 2 { return if e.dialog.kind == kind { E_STATUS } else { E_WRONG_DIALOG } }
+    e.dialog.updates += 1
+    let p = e.dialog.params
+    let done = match kind {
+        .Save => {
+            let r = e.savedata(p)
+            e.mem.w32(p + 28, r)
+            true
+        }
+        .Message => {
+            if !e.dialog.aborted && e.dialog.updates >= PATIENCE {
+                e.mem.w32(p + 28, 0)
+                if e.mem.r32(p) >= 0x244 { e.mem.w32(p + 0x240, 1) }
+                true
+            } else { e.dialog.aborted && e.dialog.updates >= FADE }
+        }
+        _ => {
+            // Everything else is cancelled.
+            e.mem.w32(p + 28, 1)
+            true
+        }
+    }
+    if done { e.dialog.state = 3 }
+    // The program waits for the dialog to draw.
+    e.slowly(0, 100)
+}
+
+@overflow(wrap)
+pub fn Emu.dialog_stop(mut e: Emu, kind: DialogKind) -> u32 {
+    if e.dialog_status(kind) != 3 { return if e.dialog.kind == kind { E_STATUS } else { E_WRONG_DIALOG } }
+    e.dialog.state = 4
+    e.dialog.at = e.now + (if kind is .Save { CLOSE_SAVE_US } else { CLOSE_US }) * CLOCK_MHZ
+    // Saves are cleaned up by a thread of priority 32, before the call returns to a less urgent one.
+    if kind is .Save && e.threads[e.me()].prio > 32 { e.dialog.state = 0 }
+    0
+}
+
+pub fn Emu.dialog_abort(mut e: Emu, kind: DialogKind) -> u32 {
+    if e.dialog_status(kind) != 2 { return if e.dialog.kind == kind { E_STATUS } else { E_WRONG_DIALOG } }
+    e.dialog.aborted = true
+    0
+}

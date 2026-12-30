@@ -130,7 +130,7 @@ pub fn choose_file() -> str needs { User32 } {
 priv fn keep<T>(_v: T) {}
 
 /// Runs `e` in a window until the program ends or the user closes it. `save` runs about once a second and at the end.
-pub fn play(mut e: Emu, title: str, dir: str) needs { User32, Exec, std.sys.Fs, std.sys.Stdio } {
+pub fn play(mut e: Emu, title: str, dir: str, saves: str) needs { User32, Exec, std.sys.Fs, std.sys.Stdio } {
     if !(std.os.target() is .Windows) { return }
     let _ = User32.dpi_aware()
     let _ = User32.timer(1)
@@ -172,6 +172,7 @@ pub fn play(mut e: Emu, title: str, dir: str) needs { User32, Exec, std.sys.Fs, 
     let frame = 0u64
     let pad = PadState {}
     let has_pad = false
+    let warned = false
     while !e.exited && User32.exists(window) != 0 {
         let msg = Msg {}
         while User32.peek(mut msg, 0, 0, 0, 1) != 0 {
@@ -215,7 +216,14 @@ pub fn play(mut e: Emu, title: str, dir: str) needs { User32, Exec, std.sys.Fs, 
                 silent -= 1
             }
         } else { e.audio.skip() }
-        if frame % 60 == 0 { save_files(mut e.io, dir) }
+        if frame % 60 == 0 || e.io.hurry {
+            let ok = save_files(mut e.io, dir, saves)
+            // Once is enough. It goes on trying.
+            if !ok && !warned {
+                warned = true
+                complain("bpsp cannot save. Check that the disk is not full and that you may write to:\n$dir\n$saves")
+            }
+        }
 
         // Real time: 59.94 frames a second, without hurrying to catch up after a long stop.
         next += FRAME_US * 1000
@@ -223,7 +231,7 @@ pub fn play(mut e: Emu, title: str, dir: str) needs { User32, Exec, std.sys.Fs, 
         if fast || now > next + 100000000 { next = now }
         while !fast && std.perf.now_ns() < next { User32.sleep(1) }
     }
-    save_files(mut e.io, dir)
+    let _ = save_files(mut e.io, dir, saves)
     if sound != 0 {
         let _ = User32.wave_reset(sound)
         let _ = User32.wave_close(sound)

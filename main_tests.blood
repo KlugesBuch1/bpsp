@@ -1,10 +1,10 @@
 namespace bpsp
 
 test "only plain names in the program's own folder are saved" {
-    assert safe_name("$HOME/save/a.txt") == .Some("save/a.txt")
-    assert safe_name("ms0:/PSP/a.txt") is .None && safe_name("$HOME/eboot.pbp") is .None
-    assert safe_name("$HOME/a/../../b") is .None && safe_name("$HOME/a:b") is .None && safe_name("$HOME/a\\b") is .None
-    assert safe_name("$HOME/a.") is .None
+    assert safe_name("$HOME/save/a.txt", HOME) == .Some("save/a.txt")
+    assert safe_name("ms0:/PSP/a.txt", HOME) is .None && safe_name("$HOME/eboot.pbp", HOME) is .None
+    assert safe_name("$HOME/a/../../b", HOME) is .None && safe_name("$HOME/a:b", HOME) is .None && safe_name("$HOME/a\\b", HOME) is .None
+    assert safe_name("$HOME/a.", HOME) is .None
 }
 
 test "paths" {
@@ -35,4 +35,64 @@ test "dates" {
 test "sticks rest in the middle and reach both ends" {
     assert axis(0, false, false) == 128 && axis(-32768, false, false) == 0 && axis(32767, false, false) == 255
     assert axis(5000, false, false) == 128 && axis(0, true, false) == 0 && axis(0, true, true) == 128
+}
+
+/// The parameters of a save at 0x08900000: mode `mode`, game GAME00001, save `name`, file DATA.BIN with `data`.
+fn save_call(mut e: Emu, mode: u32, name: str, data: [u8]) -> u32 {
+    let p: u32 = 0x08900000
+    e.mem.fill(p, 0, 0x600)
+    e.mem.w32(p, 0x600)
+    e.mem.w32(p + 0x30, mode)
+    e.mem.put_str(p + 0x3c, "GAME00001", 13)
+    e.mem.put_str(p + 0x4c, name, 20)
+    e.mem.put_str(p + 0x64, "DATA.BIN", 13)
+    e.mem.write(0x08910000, data)
+    e.mem.w32(p + 0x74, 0x08910000)
+    e.mem.w32(p + 0x78, 64)
+    e.mem.w32(p + 0x7c, data.len().to_u32())
+    e.mem.put_str(p + 0x100, "Chapter 1", 128)
+    e.mem.w32(p + 0x5dc, 1)
+    e.savedata(p)
+}
+
+test "a save survives a restart, and a deleted one stays deleted" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let e = Emu.new()
+        assert save_call(mut e, 1, "A", b"first") == 0 && save_call(mut e, 1, "B", b"other") == 0
+        assert save_files(mut e.io, "", "/saves")
+        std.sys.Fs.write("/saves/GAME00001A/.DATA.BIN.blood-tmp-1-2", b"fi".to_vec())?
+        let e = Emu.new()
+        let room = MAX_FOLDER
+        add_folder(mut e.io, "/saves", SAVES, mut room, 0)?
+        assert save_call(mut e, 0, "A", b"") == 0
+        assert e.mem.bytes(0x08910000, 5) == b"first" && e.mem.r32(0x0890007c) == 5
+        assert e.mem.cstr(0x08900100, 128) == "Chapter 1"
+        assert save_call(mut e, 9, "A", b"") == 0 && save_call(mut e, 0, "A", b"") == 0x80110307
+        assert save_files(mut e.io, "", "/saves")
+        assert !std.sys.Fs.exists("/saves/GAME00001A")? && std.sys.Fs.exists("/saves/GAME00001B/DATA.BIN")?
+    }
+}
+
+test "a save that a psp encrypted is refused, not misread" {
+    let e = Emu.new()
+    assert save_call(mut e, 1, "A", b"first") == 0
+    let .Some(f) = e.io.find("$SAVES/GAME00001A/PARAM.SFO") else { fail Missing {} }
+    let v = parse_sfo(e.io.files[f].data)
+    for x in mut v { if x.name == "SAVEDATA_FILE_LIST" { x.data[13] = 7 } }
+    e.io.files[f].data = build_sfo(v)
+    assert save_call(mut e, 0, "A", b"") == 0x80110306 && e.log.len() > 0
+}
+struct Missing {}
+
+test "sfo files are read back, and damaged ones give nothing" {
+    let v: Vec<SfoField> = [SfoField { name: "A", kind: SFO_TEXT, room: 8, data: b"hi\0" }, SfoField { name: "BB", kind: SFO_NUMBER, room: 4, data: [1, 2, 3, 4] }]
+    let d = build_sfo(v)
+    let w = parse_sfo(d)
+    assert w.len() == 2 && sfo_text(w, "A") == "hi" && sfo_value(w, "BB") == [1, 2, 3, 4] && w[0].room == 8
+    assert parse_sfo(d.view_of()[0..50]).is_empty() && parse_sfo(b"").is_empty()
+}
+
+test "wildcards" {
+    assert wild("A?C", "ABC") && wild("a*", "ABC") && wild("*", "") && wild("*C*", "ABCD") && wild("", "")
+    assert !wild("A?C", "ABBC") && !wild("", "A") && !wild("A*D", "ABC")
 }

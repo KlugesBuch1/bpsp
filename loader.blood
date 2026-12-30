@@ -20,9 +20,9 @@ pub fn LoadError.text(x: LoadError) -> str {
 }
 
 @overflow(wrap)
-priv fn u16_at(d: [u8], at: u64) -> u32 { if at + 2 <= d.len() { std.bytes.load_u16_le(d, at).to_u32() } else { 0 } }
+pub fn u16_at(d: [u8], at: u64) -> u32 { if at + 2 <= d.len() { std.bytes.load_u16_le(d, at).to_u32() } else { 0 } }
 @overflow(wrap)
-priv fn u32_at(d: [u8], at: u64) -> u32 { if at + 4 <= d.len() { std.bytes.load_u32_le(d, at) } else { 0 } }
+pub fn u32_at(d: [u8], at: u64) -> u32 { if at + 4 <= d.len() { std.bytes.load_u32_le(d, at) } else { 0 } }
 
 /// Starts the program in `data`, a file at `path` on the PSP's file system.
 @overflow(wrap)
