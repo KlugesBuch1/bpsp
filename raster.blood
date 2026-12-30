@@ -149,7 +149,7 @@ pub fn Pipe.new(g: Ge, through: bool) -> Pipe {
         blend: r[0x21] & 1 == 1 && !clear, src_factor: r[0xdf] & 15, dst_factor: (r[0xdf] >> 4) & 15, equation: (r[0xdf] >> 8) & 7,
         src_fix: r[0xe0], dst_fix: r[0xe1], dither: r[0x20] & 1 == 1 && !clear, dith: [r[0xe2], r[0xe3], r[0xe4], r[0xe5]],
         logic: if r[0x28] & 1 == 1 && !clear { r[0xe6] & 15 } else { 3 },
-        keep: if clear { (if r[0xd3] & 0x100 != 0 { 0 } else { 0x00ffffff }) | (if r[0xd3] & 0x200 != 0 { 0 } else { 0xff000000 }) }
+        keep: if clear { (if r[0xd3] & 0x100 != 0 { 0 } else { 0x00ffffff }) | (if r[0xd3] & 0x200 != 0 { (r[0xe9] & 0xff) << 24 } else { 0xff000000 }) }
             else { r[0xe8] | ((r[0xe9] & 0xff) << 24) },
         cull: if r[0x1d] & 1 == 1 && !clear { (r[0x9b] & 1) + 1 } else { 0 },
     }
@@ -557,12 +557,12 @@ priv fn textured(p: Pipe, t: simd<u32, 8>, c: simd<u32, 8>) -> simd<u32, 8> {
         let y = (c >> sh) & ff
         let v = match p.func {
             0 => (x * (y + one)) >> (if p.double { 7 } else { 8 })
-            1 => if p.func_alpha { (y * (ff - ta) + x * ta + ff) >> 8 } else { x }
-            2 => (y * (ff - x) + eight((p.env >> sh) & 0xff) * x + ff) >> 8
+            1 => if p.func_alpha { (y * (ff - ta) + x * ta + ff) >> (if p.double { 7 } else { 8 }) } else { x }
+            2 => (y * (ff - x) + eight((p.env >> sh) & 0xff) * x + ff) >> (if p.double { 7 } else { 8 })
             3 => x
             _ => x + y
         }
-        if p.double && p.func != 0 { v = v << 1 }
+        if p.double && (p.func > 2 || (p.func == 1 && !p.func_alpha)) { v = v << 1 }
         out = out | (least(v, ff) << sh)
     }
     out

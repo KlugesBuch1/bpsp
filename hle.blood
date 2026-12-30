@@ -318,8 +318,13 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         0x617f3fe6 | 0xd97f94d8 => { // sceDmacMemcpy, sceDmacTryMemcpy
             if a2 == 0 { return .Some(0x80000104) }
             if !e.mem.ok(a0) || !e.mem.ok(a1) { return .Some(0x80000103) }
+            if nid == 0xd97f94d8 && e.dmac_free > e.now { return .Some(0x80000021) } // sceDmacTryMemcpy
             e.mem.move_bytes(a0, a1, a2)
-            0
+            if a2 < 272 { return .Some(0) }
+            // The caller sleeps until it is copied.
+            let us = 10 + a2.to_u64() / 256
+            e.dmac_free = std.num.max(e.dmac_free, e.now) + us * CLOCK_MHZ
+            e.slowly(0, (e.dmac_free - e.now) / CLOCK_MHZ)
         }
         0x52df196c => e.mem.cstr(a0, 0x100000).len().to_u32() // strlen
         0x79d1c3fa | 0xb435dec5 | 0x3ee30821 // sceKernelDcacheWritebackAll, sceKernelDcacheWritebackInvalidateAll, sceKernelDcacheWritebackRange

@@ -223,6 +223,8 @@ pub struct Emu {
     pub idle: (u32, u32)
     pub hcount_shift: u32 = 0
     pub clocks: Clocks
+    /// When `sceDmacMemcpy` is done with what it was given.
+    pub dmac_free: u64 = 0
     /// The callbacks for changes of power, 0 for a free slot.
     pub power_cbs: [u32; 16]
     pub volatile_held: bool = false

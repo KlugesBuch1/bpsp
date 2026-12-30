@@ -43,13 +43,16 @@ pub struct Ge {
     /// The last primitive type but 7, which means the same again.
     pub last_prim: u32
     pub carry: Vec<Vert>
+    /// Texture coordinates and normal of the last vertex that had some.
+    pub last_uv: (f32, f32)
+    pub last_n: Vec3
 }
 
 pub fn Ge.new() -> Ge {
     Ge {
         reg: [0; 256], bones: [0.0; 96], world: [0.0; 12], view: [0.0; 12], proj: [0.0; 16], texm: [0.0; 12], clut: [0; 1024], pal: [0; 512], pal_fmt: 4,
         vaddr: 0, iaddr: 0, offset: 0, lists: [], callbacks: [GeCallback {}; 16], translation: 0x400, ending: .None, over: .None, spare: all_ids(),
-        visible: true, free_at: 0, cost: 0, last_prim: 0, carry: [],
+        visible: true, free_at: 0, cost: 0, last_prim: 0, carry: [], last_uv: (0.0, 0.0), last_n: Vec3 { x: 0.0, y: 0.0, z: 1.0 },
     }
 }
 
@@ -270,9 +273,30 @@ priv fn Emu.ge_transfer(mut e: Emu, wide: bool) {
     let (dx, dy) = (r[0xec] & 0x3ff, (r[0xec] >> 10) & 0x3ff)
     let (w, h) = ((r[0xee] & 0x3ff) + 1, ((r[0xee] >> 10) & 0x3ff) + 1)
     for y in 0..h {
-        e.mem.move_bytes(dst + ((dy + y) * dw + dx) * bpp, src + ((sy + y) * sw + sx) * bpp, w * bpp)
+        e.ge_row(dst + ((dy + y) * dw + dx) * bpp, src + ((sy + y) * sw + sx) * bpp, w * bpp)
+    }
+    e.ge.cost += (w * h * bpp).to_u64() / 2
+}
+
+/// Copies `n` bytes the way the hardware does: up to 64 at a time, so that a row can run into itself or
+/// from one mirror of the video memory into the next. What is not there reads as zero.
+@overflow(wrap)
+pub fn Emu.ge_row(mut e: Emu, to: u32, from: u32, n: u32) {
+    if e.mem.ok(from) && e.mem.ok(to + n - 1) && (from ^ (from + n - 1)) >> 21 == 0 && (to ^ (to + n - 1)) >> 21 == 0 && (to <= from || to >= from + n) {
+        e.mem.move_bytes(to, from, n)
+        return
+    }
+    let i = 0u32
+    while i < n {
+        let k = std.num.min(std.num.min(n - i, 64 - ((from + i) & 63)), 0x00200000 - ((to + i) & 0x001fffff))
+        let (a, b) = (mirrored(from + i), mirrored(to + i))
+        if e.mem.ok(a) { e.mem.move_bytes(b, a, k) } else { e.mem.fill(b, 0, k) }
+        i += k
     }
 }
+
+/// Behind the last mirror the video memory begins again.
+priv fn mirrored(a: u32) -> u32 { if a >> 23 == 9 { 0x04000000 | (a & 0x001fffff) } else { a } }
 
 // Vertices.
 
@@ -354,7 +378,7 @@ pub fn expand(p: u32, fmt: u32) -> u32 {
 }
 
 @overflow(wrap)
-priv fn Emu.vertex(e: Emu, l: Layout, index: u32) -> Raw {
+priv fn Emu.vertex(mut e: Emu, l: Layout, index: u32) -> Raw {
     let v = Raw { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, n: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, u: 0.0, v: 0.0, color: [0.0; 4], w: [0.0; 8] }
     let at = e.ge.vaddr + index * l.size * l.morphs
     let t = l.t
@@ -400,6 +424,12 @@ priv fn Emu.vertex(e: Emu, l: Layout, index: u32) -> Raw {
             v.pos.z += comp(e.mem, p, 2, pf) * m
         }
     }
+    // What a vertex does not have stays as in the last one that had it.
+    if t & 3 != 0 { e.ge.last_uv = (v.u, v.v) } else {
+        v.u = e.ge.last_uv.0
+        v.v = e.ge.last_uv.1
+    }
+    if (t >> 5) & 3 != 0 { e.ge.last_n = v.n } else { v.n = e.ge.last_n }
     if (t >> 2) & 7 < 4 {
         // No vertex color: the material's ambient color stands in.
         let amb = e.ge.reg[0x55]
@@ -458,8 +488,7 @@ priv fn Emu.shade(e: Emu, l: Layout, r: Raw) -> Vert {
     }
     let world = mul43(e.ge.world, pos, 1.0)
     if e.ge.reg[0x51] & 1 == 1 { n = Vec3 { x: -n.x, y: -n.y, z: -n.z } }
-    let has_n = (l.t >> 5) & 3 != 0
-    let wn = if has_n { norm(mul43(e.ge.world, n, 0.0)) } else { Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+    let wn = norm(mul43(e.ge.world, n, 0.0))
     let eye = mul43(e.ge.view, world, 1.0)
     let m = e.ge.proj
     out.x = m[0] * eye.x + m[4] * eye.y + m[8] * eye.z + m[12]
@@ -556,11 +585,14 @@ priv fn Emu.light(e: Emu, mut out: Vert, l: Layout, r: Raw, pos: Vec3, n: Vec3) 
 priv fn Emu.to_screen(e: Emu, l: Layout, mut v: Vert) -> bool {
     if l.through { return true }
     let iw = 1.0 / v.w
-    v.x = v.x * iw * e.ge.f(0x42) + e.ge.f(0x45) - (e.ge.reg[0x4c] & 0xffff).to_f32() / 16.0
-    v.y = v.y * iw * e.ge.f(0x43) + e.ge.f(0x46) - (e.ge.reg[0x4d] & 0xffff).to_f32() / 16.0
+    let x = v.x * iw * e.ge.f(0x42) + e.ge.f(0x45)
+    let y = v.y * iw * e.ge.f(0x43) + e.ge.f(0x46)
+    v.x = x - (e.ge.reg[0x4c] & 0xffff).to_f32() / 16.0
+    v.y = y - (e.ge.reg[0x4d] & 0xffff).to_f32() / 16.0
     v.z = v.z * iw * e.ge.f(0x44) + e.ge.f(0x47)
     v.w = iw
-    v.x.abs() < 4096.0 && v.y.abs() < 4096.0
+    // The hardware's own screen has no place for the rest.
+    x >= 0.0 && x < 4096.0 && y >= 0.0 && y < 4096.0
 }
 
 @overflow(wrap)
@@ -568,7 +600,7 @@ priv fn Emu.index(e: Emu, l: Layout, i: u32) -> u32 {
     match (l.t >> 11) & 3 {
         1 => e.mem.r8(e.ge.iaddr + i)
         2 => e.mem.r16(e.ge.iaddr + i * 2)
-        3 => e.mem.r32(e.ge.iaddr + i * 4)
+        3 => e.mem.r16(e.ge.iaddr + i * 4) // the upper half is ignored
         _ => i
     }
 }
@@ -707,7 +739,7 @@ priv fn Emu.triangle(mut e: Emu, l: Layout, p: Pipe, a: Vert, b: Vert, c: Vert) 
         e.flat(l, p, a, b, c, c)
         return
     }
-    if beyond([a, b, c]) { return }
+    if beyond([a, b, c]) || (a.w <= 0.0 && b.w <= 0.0 && c.w <= 0.0) { return }
     let da = a.z + a.w
     let db = b.z + b.w
     let dc = c.z + c.w
@@ -735,8 +767,9 @@ priv fn Emu.flat(mut e: Emu, l: Layout, p: Pipe, a: Vert, b: Vert, c: Vert, last
     let a = a
     let b = b
     let c = c
-    if !l.through && (a.w <= 0.0 || b.w <= 0.0 || c.w <= 0.0) { return }
     if !e.to_screen(l, mut a) || !e.to_screen(l, mut b) || !e.to_screen(l, mut c) { return }
+    // Without depth clamping a vertex too near or too far takes the whole triangle with it.
+    if !l.through && !p.clamp && [a.z, b.z, c.z].any({ z => z < 0.0 || z >= 65536.0 }) { return }
     if !p.smooth {
         a.c = last.c
         b.c = last.c

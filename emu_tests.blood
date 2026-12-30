@@ -241,3 +241,12 @@ test "modules: one that will not start goes away, and one that runs has to stop 
     assert e.module_ran(e.errands[0].thread, 1) == .Some(0)
     assert e.module(101) is .None
 }
+
+test "block transfer: a row runs into itself 64 bytes at a time" {
+    let e = Emu.new()
+    for i in 0u32..64 { e.mem.w8(0x04000000 + i, i) }
+    e.ge_row(0x04000040, 0x04000000, 128)
+    assert e.mem.r8(0x04000085) == 5
+    e.ge_row(0x04100000, 0x04800000, 16)
+    assert e.mem.r8(0x04100005) == 5
+}
