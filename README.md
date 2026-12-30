@@ -62,10 +62,10 @@ Processor time on one core of a 2.3 GHz Xeon server, without a window. How long 
 | Processor & vector unit | 33 of 56 | 58% | `███████████░░░░░░░░░` |
 | Threads & waiting | 139 of 165 | 84% | `████████████████░░░░` |
 | Graphics | 68 of 116 | 58% | `███████████░░░░░░░░░` |
-| Everything else | 43 of 73 | 58% | `███████████░░░░░░░░░` |
-| **Together** | 283 of 410 | 69% | `█████████████░░░░░░░` |
+| Everything else | 46 of 73 | 63% | `████████████░░░░░░░░` |
+| **Together** | 286 of 410 | 69% | `█████████████░░░░░░░` |
 
-Four parts count on their own: the system's dialogs and saves with 24 of 28, the disc drive with 4 of 6 (the other two need discs that don't come with the tests), power with 6 of 6 and programs that load others with 11 of 13.
+Five parts count on their own: the system's dialogs and saves with 24 of 28, the disc drive with 4 of 6 (the other two need discs that don't come with the tests), power with 6 of 6, programs that load others with 11 of 13 and sound with 14 of 79 (sound effects are right in all 13 of theirs, music in ATRAC3 and MP3 is missing).
 
 Many of the others differ in a few lines, often about timing or rare errors.
 

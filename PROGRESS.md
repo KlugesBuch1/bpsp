@@ -6,21 +6,22 @@ Read this first, then go on at the first item that is not done.
 
 | | Start | Now |
 |---|--:|--:|
-| Own tests | 20 | 38 |
-| Hardware tests | 170 of 410 | 283 of 410 |
+| Own tests | 20 | 40 |
+| Hardware tests | 170 of 410 | 286 of 410 |
 | Utility | 1 of 28 | 24 of 28 |
 | Disc drive | 0 of 6 | 4 of 6 |
 | Power | 0 of 6 | 6 of 6 |
 | Modules | 1 of 13 | 11 of 13 |
+| Audio | 0 of 79 | 14 of 79 |
 
-Folders not counted yet: font 0 of 23, jpeg 0 of 11, video 0 of 38, audio 0 of 79.
+Folders not counted yet: font 0 of 23, jpeg 0 of 11, video 0 of 38.
 
 ## Work
 
 1. Saves: done.
 2. Discs: done, but only tried with homebrew on a disc.
-3. System calls: in progress. Threads, callbacks, timers, pools, file calls, modules, power, display lists, clipping and light are done. Next: rtc, sampling of the buttons (`ctrl`), then what is still printed as "Not implemented".
-4. Sound
+3. System calls: in progress. Threads, callbacks, timers, pools, file calls, modules, power, display lists, clipping, light and dates are done. What is still printed as "Not implemented" is almost all sound, video, fonts and pictures, which are items 4 and 6.
+4. Sound: sceSasCore is done (all 13 of its tests match). Next: MP3 (`sceMp3`), then ATRAC3 and ATRAC3+ (`sceAtrac3plus`, `sceAudiocodec`), then the details of `sceAudio` (audio/sceaudio, blocking, output2).
 5. Speed
 6. Video and system screens
 7. GPU renderer
@@ -44,6 +45,7 @@ Folders not counted yet: font 0 of 23, jpeg 0 of 11, video 0 of 38, audio 0 of 7
 - An asynchronous file call belongs to a kernel thread whose priority decides when it starts, as on a PSP.
 - Setting the clock changes what a program is told, not how fast it runs: every instruction counts as one cycle at 222 MHz, which is about what a PSP reaches at 333. Would change if a game runs too slow or too fast by the clock.
 - The firmware's libraries (`sceUtilityLoadModule`) are only marked as loaded, since bpsp answers their calls itself.
+- Sound effects are mixed as whole numbers in the order the tests show: envelope, then volume, rounded down each time. Between samples it goes in a straight line, which no test measures. Would change if a game sounds dull or harsh.
 - `tests/hardware.py` gives the tests in modules, font, jpeg, video and audio a copy of their own folder, because they read files from it. The first 410 run as before.
 
 ## Known problems
@@ -55,6 +57,7 @@ Folders not counted yet: font 0 of 23, jpeg 0 of 11, video 0 of 38, audio 0 of 7
 - The save dialog shows times in UTC and no pictures.
 - The rounding modes and status bits of the FPU (`cpu/fpu/rounding`, `roundmode`, `fcr`) are ignored. No game is known to need them.
 - `modules/cutrel` wants the test suite's own folder on host0:, and `modules/unresolved` an error for calls that no firmware has. bpsp answers 0 with a warning, because most of what it does not know is real.
+- The echo and hall effects of sceSasCore are silent, and its noise is not the PSP's own. Voices made of ATRAC3 are silent too.
 - Registers are not overwritten after a system call (`misc/deadbeef`).
 
 ## To test on Windows
@@ -65,3 +68,4 @@ Written on Linux, where there is no window. The Windows build was only compiled,
 2. Open an ISO or CSO of a game you own whose EBOOT.BIN is decrypted, by dropping it on bpsp.exe and with the file picker. Then run it from a console and send what it prints: `bpsp game.iso --frames 3600 --screenshot out.ppm`. The lines "Not implemented" say what is missing.
 3. Save, close bpsp, start it again and load. The files should be in `%APPDATA%\bpsp\SAVEDATA`.
 4. A game that loads parts of itself (`sceKernelLoadModule`) or starts another program (`sceKernelLoadExec`): whether it gets past that point.
+5. Sound effects in a real game: whether pitch and volume are right and nothing crackles.
