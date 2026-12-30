@@ -259,3 +259,33 @@ test "light: powers are exact at powers of two and straight lines between them" 
     // A true power is 0.5625.
     assert rough_pow(0.75, 2.0) == 0.5
 }
+
+priv fn sas_call(mut e: Emu, nid: u32, args: [u32; 6]) -> u32 {
+    for i in 0u64..6 { e.cpu.r[4 + i] = args[i] }
+    e.sas_set(nid)
+}
+
+test "sound effects: a plain sound goes through its envelope and ends" {
+    let e = Emu.new()
+    e.cur = e.thread_create("main", 0x08900000, 0x20, 0x1000, 0)
+    let core = 0x08a00000u32
+    let sound = 0x08b00000u32
+    let out = 0x08c00000u32
+    for i in 0u32..40 { e.mem.w16(sound + i * 2, 1000) }
+    assert e.sas_init(core, 64, 32, 0, 44100) == 0
+    assert sas_call(mut e, 0xe1cd9561, [core, 0, sound, 40, 0xffffffff, 0]) == 0
+    assert sas_call(mut e, 0x019b25eb, [core, 0, 15, 0x20000000, 0, 0]) == 0
+    assert sas_call(mut e, 0x76f01aca, [core, 0, 0, 0, 0, 0]) == 0
+    assert sas_call(mut e, 0x76f01aca, [core, 0, 0, 0, 0, 0]) == 0x80420016
+    let _ = e.sas_core(core, out, .None)
+    // 32 samples of silence, then up to full volume in two.
+    assert e.mem.r16(out + 32 * 4) == 0
+    assert e.mem.r16(out + 33 * 4) == 500
+    assert e.mem.r16(out + 34 * 4) == 1000
+    assert e.sas[0].ended == 0xfffffffe
+    e.cur = e.threads[0].uid
+    let _ = e.sas_core(core, out, .None)
+    assert e.mem.r16(out + 7 * 4) == 1000
+    assert e.mem.r16(out + 8 * 4) == 0
+    assert e.sas[0].ended == 0xffffffff
+}

@@ -1,0 +1,429 @@
+/// `__sceSas*`: the sound effects of most games. Up to 32 voices, each a compressed or plain sound with its own
+/// pitch, volume and envelope, mixed into a buffer that the program then plays.
+namespace bpsp
+
+const VOICES: u64 = 32
+/// The height of an envelope at full volume.
+const FULL: i64 = 0x40000000
+/// A voice is silent for this many samples after it starts.
+const LATE: u32 = 32
+
+const E_SAS_ADDR: u32 = 0x80420005
+const E_SAS_VOICE: u32 = 0x80420010
+const E_SAS_CURVE: u32 = 0x80420013
+const E_SAS_LOOP: u32 = 0x80420015
+const E_SAS_STATE: u32 = 0x80420016
+const E_SAS_VOLUME: u32 = 0x80420018
+
+@derive(Copy, Eq)
+pub enum Sound { Nothing, Vag, Pcm, Noise }
+
+@derive(Copy, Eq)
+pub enum Step { Attack, Decay, Sustain, Release }
+
+@derive(Copy)
+pub struct Voice {
+    pub sound: Sound = .Nothing
+    pub at: u32 = 0
+    pub size: u32 = 0
+    /// Where a plain sound goes on after its end, -1 to stop. For a compressed one 1 if it may repeat.
+    pub again: i32 = -1
+    pub pitch: u32 = 0x1000
+    /// Left, right, and what goes to the effects.
+    pub volume: [i32; 4]
+    pub curve: [u32; 4]
+    pub rate: [u32; 4]
+    pub level: i64 = 0
+    pub on: bool = false
+    pub paused: bool = false
+    pub step: Step = .Attack
+    pub height: i64 = 0
+    /// Samples until it is heard.
+    pub wait: u32 = 0
+    /// The next sample or block to read, and where a compressed sound repeats.
+    pub pos: u32 = 0
+    pub mark: u32 = 0
+    /// The block of a compressed sound that is being played, and its last two samples from before.
+    pub block: [i32; 28]
+    pub used: u64 = 28
+    pub old: (i32, i32)
+    /// The samples around the current place, and how far it is between them, in 4096ths.
+    pub near: (i32, i32)
+    pub part: u32 = 0
+    /// Everything has been read; the voice ends after so many samples more.
+    pub over: bool = false
+    pub noise: u32 = 0x4a3b
+}
+
+pub struct Sas {
+    pub at: u32
+    pub grain: u32
+    pub count: u32
+    pub apart: bool
+    pub voices: [Voice; 32]
+    /// One bit for each voice that does not play.
+    pub ended: u32 = 0xffffffff
+    pub reverb: u32 = 0xffffffff
+}
+
+priv fn fresh_voice() -> Voice {
+    Voice { volume: [0x1000; 4], curve: [0, 1, 0, 1], rate: [0; 4], block: [0; 28], old: (0, 0), near: (0, 0) }
+}
+
+priv fn Emu.sas_find(e: Emu, at: u32) -> Option<u64> { e.sas.find_index({ s => s.at == at }) }
+
+/// The core at $a0 and voice $a1, or the error if there is none.
+priv fn Emu.sas_voice(e: Emu) -> (Option<(u64, u64)>, u32) {
+    let at = e.a(0)
+    if at == 0 || at & 63 != 0 { return (.None, E_SAS_ADDR) }
+    if e.a(1) >= 32 { return (.None, E_SAS_VOICE) }
+    let .Some(k) = e.sas_find(at) else { return (.None, 0x80420100) }
+    (.Some((k, e.a(1).to_u64())), 0)
+}
+
+priv fn good_grain(n: u32) -> bool { n >= 0x40 && n <= 0x800 && n & 31 == 0 }
+
+pub fn Emu.sas_init(mut e: Emu, at: u32, grain: u32, count: u32, mode: u32, rate: u32) -> u32 {
+    if at == 0 || at & 63 != 0 || !e.mem.ok(at) { return E_SAS_ADDR }
+    if count < 1 || count > 32 { return 0x80420002 }
+    if !good_grain(grain) { return 0x80420001 }
+    if mode > 1 { return 0x80420003 }
+    if rate != 44100 { return 0x80420004 }
+    e.sas.retain { s => s.at != at }
+    e.sas.push(Sas { at, grain, count, apart: mode == 1, voices: [fresh_voice(); 32] })
+    e.sas_show(e.sas.len() - 1)
+    0
+}
+
+/// Keeps the program's copy of the core up to date, which some look into.
+@overflow(wrap)
+priv fn Emu.sas_show(mut e: Emu, k: u64) {
+    let at = e.sas[k].at
+    e.mem.w32(at + 16, e.sas[k].ended)
+    for i in 0u64..VOICES {
+        let v = e.sas[k].voices[i]
+        let p = at + 20 + i.to_u32() * 56
+        e.mem.w32(p, v.at)
+        e.mem.w32(p + 4, v.size)
+        e.mem.w8(p + 8, (match v.sound { .Nothing => 0, .Vag => 1, .Noise => 2, .Pcm => 5 }) | (if v.paused { 0x10 } else { 0 }))
+        e.mem.w16(p + 10, v.pitch)
+        for j in 0u32..4 {
+            e.mem.w16(p + 12 + j * 2, v.volume[j.to_u64()].to_u32())
+            e.mem.w32(p + 24 + j * 4, v.rate[j.to_u64()])
+            e.mem.w8(p + 44 + j, v.curve[j.to_u64()])
+        }
+        e.mem.w32(p + 40, v.level.to_u32())
+        e.mem.w32(p + 52, v.height.to_u32())
+    }
+}
+
+/// The calls that change one voice.
+pub fn Emu.sas_set(mut e: Emu, nid: u32) -> u32 {
+    let (found, error) = e.sas_voice()
+    let .Some(place) = found else { return error }
+    let (k, i) = place
+    let v = e.sas[k].voices[i]
+    let r = e.change_voice(mut v, nid)
+    if r != 0 { return r }
+    if v.on && !e.sas[k].voices[i].on { e.sas[k].ended = e.sas[k].ended & ~(1 << i.to_u32()) }
+    e.sas[k].voices[i] = v
+    e.sas_show(k)
+    0
+}
+
+@overflow(wrap)
+priv fn Emu.change_voice(e: Emu, mut v: Voice, nid: u32) -> u32 {
+    let args: [u32; 5] = [e.a(2), e.a(3), e.a(4), e.a(5), e.a(6)]
+    match nid {
+        0x99944089 => { // __sceSasSetVoice
+            if args[1] == 0 || args[1] & 15 != 0 { return 0x80420014 }
+            if args[2] > 1 { return E_SAS_LOOP }
+            v.sound = .Vag
+            v.at = args[0]
+            v.size = args[1]
+            v.again = args[2].to_i32()
+        }
+        0xe1cd9561 => { // __sceSasSetVoicePCM
+            if args[1] < 1 || args[1] > 0x10000 { return 0x8042001a }
+            if args[2].to_i32() >= args[1].to_i32() { return E_SAS_LOOP }
+            v.sound = .Pcm
+            v.at = args[0]
+            v.size = args[1]
+            v.again = std.num.max(args[2].to_i32(), -1)
+        }
+        0xb7660a23 => { // __sceSasSetNoise
+            if args[0] > 63 { return 0x80420011 }
+            v.sound = .Noise
+            v.size = args[0]
+        }
+        0xad84d37f => { // __sceSasSetPitch
+            if args[0] > 0x4000 { return 0x80420012 }
+            v.pitch = args[0]
+        }
+        0x440ca7d8 => { // __sceSasSetVolume
+            for j in 0u64..4 { if args[j].to_i32() > 0x1000 || args[j].to_i32() < -0x1000 { return E_SAS_VOLUME } }
+            for j in 0u64..4 { v.volume[j] = args[j].to_i32() }
+        }
+        0x019b25eb => { // __sceSasSetADSR
+            for j in 0u64..4 { if (args[0] >> j.to_u32()) & 1 == 1 && args[j + 1] >> 31 == 1 { return 0x80420019 } }
+            for j in 0u64..4 { if (args[0] >> j.to_u32()) & 1 == 1 { v.rate[j] = args[j + 1] } }
+        }
+        0x9ec3676a => { // __sceSasSetADSRmode
+            // Attack only goes up, decay and release only down.
+            let fits: [u32; 4] = [0x15, 0x2a, 0x3f, 0x2a]
+            for j in 0u64..4 {
+                let c = args[j + 1] & 0x7fffffff
+                if (args[0] >> j.to_u32()) & 1 == 1 && (c > 5 || (fits[j] >> c) & 1 == 0) { return E_SAS_CURVE }
+            }
+            for j in 0u64..4 { if (args[0] >> j.to_u32()) & 1 == 1 { v.curve[j] = args[j + 1] & 0x7fffffff } }
+        }
+        0xcbcd4f79 => return simple_envelope(mut v, args[0], args[1]) // __sceSasSetSimpleADSR
+        0x5f9529f6 => v.level = args[0].to_i32().to_i64() // __sceSasSetSL
+        0x76f01aca => { // __sceSasSetKeyOn
+            if v.paused || (v.on && v.step != .Release) { return E_SAS_STATE }
+            v.on = true
+            v.over = false
+            v.step = .Attack
+            v.height = 0
+            v.wait = LATE
+            v.pos = 0
+            v.mark = 0
+            v.used = 28
+            v.old = (0, 0)
+            v.part = 0
+            v.near = (0, 0)
+        }
+        0xa0cf2fa4 => { // __sceSasSetKeyOff
+            if v.paused || !v.on || v.step == .Release { return E_SAS_STATE }
+            v.step = .Release
+        }
+        _ => return 0
+    }
+    0
+}
+
+/// A rate of 7 bits: 4 to 7 in the lower two, shifted by the rest.
+@overflow(wrap)
+fn old_rate(n: u32, top: u32) -> u32 { if n == 0x7f { 0 } else { std.num.max(((7 - (n & 3)) << top) >> (n >> 2), 1) } }
+
+/// `__sceSasSetSimpleADSR`: an envelope packed into two registers, as the first PlayStation has it.
+@overflow(wrap)
+fn simple_envelope(mut v: Voice, a: u32, b: u32) -> u32 {
+    if b & 0x2000 != 0 { return E_SAS_CURVE }
+    v.curve[0] = if a & 0x8000 != 0 { 2 } else { 0 }
+    v.rate[0] = old_rate((a >> 8) & 0x7f, 26)
+    v.curve[1] = 3
+    v.rate[1] = std.num.min(0x80000000 >> ((a >> 4) & 15), 0x7fffffff)
+    v.level = (((a & 15) + 1) << 26).to_i64()
+    v.curve[2] = b >> 14
+    let n = (b >> 6) & 0x7f
+    v.rate[2] = old_rate(n, if b >> 14 == 3 { 24 } else { 26 })
+    let r = b & 31
+    if b & 0x20 != 0 {
+        v.curve[3] = 3
+        v.rate[3] = if r == 31 { 0 } else { std.num.min(0x80000000 >> r, 0x7fffffff) }
+    } else {
+        v.curve[3] = 1
+        v.rate[3] = if r == 31 { 0 } else if r == 30 { 0x40000000 } else { std.num.max(0x10000000 >> r, 1) }
+    }
+    0
+}
+
+/// Raises or lowers `h` by one sample's worth of a curve.
+@overflow(wrap)
+fn bend(h: i64, curve: u32, rate: u32) -> i64 {
+    let r = rate.to_i64()
+    match curve {
+        0 => h + r
+        1 => h - r
+        2 => h + (if h <= 0x30000000 { r } else { r >> 2 })
+        3 => h + ((-r * h) >> 32)
+        4 => h + 0x4000 + ((r * (FULL - h)) >> 32)
+        _ => r
+    }
+}
+
+@overflow(wrap)
+priv fn Voice.envelope(mut v: Voice) {
+    let j: u64 = match v.step { .Attack => 0, .Decay => 1, .Sustain => 2, .Release => 3 }
+    v.height = std.num.clamp(bend(v.height, v.curve[j], v.rate[j]), 0, FULL)
+    match v.step {
+        .Attack => if v.height >= FULL { v.step = .Decay }
+        .Decay => if v.height <= v.level { v.step = .Sustain }
+        .Sustain => {}
+        .Release => if v.height <= 0 { v.on = false }
+    }
+}
+
+/// What the hardware makes of the last two samples for each kind of block, in 64ths. The kinds after 4 are not
+/// meant to be used and read what lies behind its table.
+const PREDICT: [(i32, i32); 16] = [
+    (0, 0), (60, 0), (115, -52), (98, -55), (122, -60), (0, 0), (0, 0), (52, 0), (55, -2), (60, -125), (0, 0), (0, -91), (0, 0), (2, -216), (125, 0), (0, -151),
+]
+
+/// Reads the next block of a compressed sound; false after the last.
+@overflow(wrap)
+priv fn Voice.block_next(mut v: Voice, m: Mem) -> bool {
+    if v.over || v.pos >= v.size { return false }
+    let at = v.at + v.pos
+    let head = m.r8(at)
+    let flags = m.r8(at + 1)
+    if flags == 7 { return false }
+    if flags == 6 || flags == 4 { v.mark = v.pos }
+    let (p, q) = PREDICT[(head >> 4).to_u64()]
+    let shift = 12 - (head & 15).to_i32()
+    let (a, b) = v.old
+    for i in 0u32..28 {
+        let n = (m.r8(at + 2 + i / 2) >> ((i & 1) * 4)) & 15
+        let x = ((n << 28).to_i32() >> 28)
+        let x = if shift >= 0 { x << shift } else { x >> -shift }
+        let s = std.num.clamp(x + ((a * p + b * q) >> 6), -32768, 32767)
+        b = a
+        a = s
+        v.block[i.to_u64()] = s
+    }
+    v.old = (a, b)
+    v.used = 0
+    v.pos += 16
+    // Other values mean nothing, even with the same bits.
+    if flags == 3 && v.again > 0 { v.pos = v.mark } else if flags == 1 || flags == 3 { v.over = true }
+    true
+}
+
+/// The next sample of the sound at its own pace; nothing after the end.
+@overflow(wrap)
+priv fn Voice.read(mut v: Voice, m: Mem) -> Option<i32> {
+    match v.sound {
+        .Vag => {
+            if v.used >= 28 { if !v.block_next(m) { return .None } }
+            v.used += 1
+            .Some(v.block[v.used - 1])
+        }
+        .Pcm => {
+            if v.pos >= v.size {
+                if v.again < 0 { return .None }
+                v.pos = v.again.to_u32()
+            }
+            v.pos += 1
+            .Some(m.r16(v.at + (v.pos - 1) * 2).to_i16().to_i32())
+        }
+        .Noise => {
+            // shortcut: any noise will do, the hardware's own sequence is not known.
+            v.noise = (v.noise >> 1) ^ (if v.noise & 1 == 1 { 0xb400 } else { 0 })
+            .Some(v.noise.to_i16().to_i32())
+        }
+        .Nothing => .Some(0)
+    }
+}
+
+/// Moves on by one sample of the output. False at the end of the sound.
+@overflow(wrap)
+priv fn Voice.advance(mut v: Voice, m: Mem) -> bool {
+    v.part += v.pitch
+    while v.part >= 0x1000 {
+        v.part -= 0x1000
+        // One past the end, so that the last sample is heard.
+        if v.near.0 == ENDED { return false }
+        v.near.0 = v.near.1
+        v.near.1 = v.read(m) ?? ENDED
+        if v.near.0 == ENDED { return false }
+    }
+    true
+}
+
+/// No sample has this value.
+const ENDED: i32 = 0x7fffffff
+
+/// `__sceSasCore` and `__sceSasCoreWithMix`: plays all voices for one grain into `out`, together with what is there.
+@overflow(wrap)
+pub fn Emu.sas_core(mut e: Emu, at: u32, out: u32, mix: Option<(u32, u32)>) -> u32 {
+    if at == 0 || at & 63 != 0 { return E_SAS_ADDR }
+    let .Some(k) = e.sas_find(at) else { return 0x80420100 }
+    let apart = e.sas[k].apart
+    if apart && mix is .Some(_) { return 0x80000004 }
+    let no = e.cannot_wait()
+    if no != 0 { return no }
+    let n = e.sas[k].grain.to_u64()
+    let wide = if apart { 4u64 } else { 2 }
+    let sum = std.Vec.filled(n * wide, 0i32)
+    for i in 0u64..e.sas[k].count.to_u64() {
+        let v = e.sas[k].voices[i]
+        if !v.on || v.paused { continue }
+        for s in 0..n {
+            if v.wait > 0 {
+                v.wait -= 1
+                if v.wait == 0 {
+                    // A compressed sound comes one sample later still.
+                    v.near.0 = if v.sound == .Vag { 0 } else { v.read(e.mem) ?? 0 }
+                    v.near.1 = v.read(e.mem) ?? ENDED
+                }
+                continue
+            }
+            let a = v.near.0
+            let b = if v.near.1 == ENDED { a } else { v.near.1 }
+            let x = a + (((b - a) * v.part.to_i32()) >> 12)
+            let x = (x.to_i64() * v.height) >> 30
+            for c in 0..wide { sum[s * wide + c] += ((x * v.volume[c].to_i64()) >> 12).to_i32() }
+            v.envelope()
+            if !v.advance(e.mem) { v.on = false }
+            if !v.on { break }
+        }
+        if !v.on {
+            v.height = 0
+            e.sas[k].ended = e.sas[k].ended | (1 << i.to_u32())
+        }
+        e.sas[k].voices[i] = v
+    }
+    // shortcut: the effects (echo, halls) are not heard. They need the hardware's own filters.
+    for s in 0..n {
+        for c in 0..wide {
+            // Apart, each channel has a part of the buffer for itself.
+            let p = out + (if apart { c * n + s } else { s * wide + c }).to_u32() * 2
+            let had = if mix is .Some(m) { (e.mem.r16(p).to_i16().to_i32() * (if c == 0 { m.0 } else { m.1 }).to_i32()) >> 12 } else { 0 }
+            e.mem.w16(p, std.num.clamp(sum[s * wide + c] + had, -32768, 32767).to_u32())
+        }
+    }
+    e.sas_show(k)
+    // The second processor of a PSP does this in about a tenth of the time it lasts.
+    e.slowly(0, 100 + n * 2)
+}
+
+/// The calls about the whole core.
+pub fn Emu.sas_all(mut e: Emu, nid: u32) -> u32 {
+    let at = e.a(0)
+    if at == 0 || at & 63 != 0 { return E_SAS_ADDR }
+    let .Some(k) = e.sas_find(at) else { return 0x80420100 }
+    let (x, y) = (e.a(1), e.a(2))
+    match nid {
+        0x787d04d5 => { // __sceSasSetPause
+            for i in 0u64..VOICES { if (x >> i.to_u32()) & 1 == 1 { e.sas[k].voices[i].paused = y != 0 } }
+            e.sas_show(k)
+        }
+        0x2c8e6ab3 => { // __sceSasGetPauseFlag
+            let bits = 0u32
+            for i in 0u64..VOICES { if e.sas[k].voices[i].paused { bits = bits | (1 << i.to_u32()) } }
+            return bits
+        }
+        0x68a46b95 => return e.sas[k].ended // __sceSasGetEndFlag
+        0x74ae582a => return if x >= 32 { E_SAS_VOICE } else { e.sas[k].voices[x.to_u64()].height.to_u32() } // __sceSasGetEnvelopeHeight
+        0x07f58c24 => for i in 0u64..VOICES { e.mem.w32(x.wrapping_add(i.to_u32() * 4), e.sas[k].voices[i].height.to_u32()) } // __sceSasGetAllEnvelopeHeights
+        0xd1e0a01e => { // __sceSasSetGrain
+            if !good_grain(x) { return 0x80420001 }
+            e.sas[k].grain = x
+        }
+        0xbd11b7c2 => return e.sas[k].grain // __sceSasGetGrain
+        0xe855bf76 => { // __sceSasSetOutputmode
+            if x > 1 { return 0x80420003 }
+            e.sas[k].apart = x == 1
+        }
+        0xe175ef66 => return if e.sas[k].apart { 1 } else { 0 } // __sceSasGetOutputmode
+        0x33d4ab37 => { // __sceSasRevType
+            if x != 0xffffffff && x > 8 { return 0x80420020 }
+            e.sas[k].reverb = x
+        }
+        0x267a6dd2 => if x > 127 { return 0x80420022 } else if y > 127 { return 0x80420021 } // __sceSasRevParam
+        0xd5a229c9 => if x > 0x1000 || y > 0x1000 { return 0x80420023 } // __sceSasRevEVOL
+        _ => {}
+    }
+    0
+}

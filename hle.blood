@@ -639,6 +639,15 @@ pub fn Emu.hle(mut e: Emu, nid: u32, index: u64) -> Option<u32> needs { std.sys.
         }
         0x647cef33 => e.audio_rest(8) // sceAudioOutput2GetRestSample
 
+        // Sound effects.
+        0x42778a9f => e.sas_init(a0, a1, a2, a3, t0) // __sceSasInit
+        0xa3589d81 => e.sas_core(a0, a1, .None) // __sceSasCore
+        0x50a14dfc => e.sas_core(a0, a1, .Some((a2, a3))) // __sceSasCoreWithMix
+        0x99944089 | 0xe1cd9561 | 0xb7660a23 | 0xad84d37f | 0x440ca7d8 | 0x019b25eb // __sceSasSetVoice, __sceSasSetVoicePCM, __sceSasSetNoise, __sceSasSetPitch, __sceSasSetVolume, __sceSasSetADSR
+        | 0x9ec3676a | 0xcbcd4f79 | 0x5f9529f6 | 0x76f01aca | 0xa0cf2fa4 => e.sas_set(nid) // __sceSasSetADSRmode, __sceSasSetSimpleADSR, __sceSasSetSL, __sceSasSetKeyOn, __sceSasSetKeyOff
+        0x787d04d5 | 0x2c8e6ab3 | 0x68a46b95 | 0x74ae582a | 0x07f58c24 | 0xd1e0a01e | 0xbd11b7c2 // __sceSasSetPause, __sceSasGetPauseFlag, __sceSasGetEndFlag, __sceSasGetEnvelopeHeight, __sceSasGetAllEnvelopeHeights, __sceSasSetGrain, __sceSasGetGrain
+        | 0xe855bf76 | 0xe175ef66 | 0x33d4ab37 | 0x267a6dd2 | 0xd5a229c9 | 0xf983b186 => e.sas_all(nid) // __sceSasSetOutputmode, __sceSasGetOutputmode, __sceSasRevType, __sceSasRevParam, __sceSasRevEVOL, __sceSasRevVON
+
         // Power, utilities, registry-like settings.
         0x737486f2 | 0xebd177d6 => e.clock_all(a0, a1, a2) // scePowerSetClockFrequency, scePowerSetClockFrequency350
         0x843fbf43 => e.clock_cpu(a0) // scePowerSetCpuClockFrequency
