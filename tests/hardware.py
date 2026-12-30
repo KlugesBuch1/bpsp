@@ -7,7 +7,7 @@ this file, runs each and counts the ones whose output is the same to the letter.
     python tests/hardware.py cpu threads/mutex  only these
     python tests/hardware.py -v cpu             also names the ones that differ
 """
-import subprocess, sys
+import shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -16,7 +16,8 @@ SUITE = HERE / "pspautotests"
 COMMIT = "59f23c0475926067c3605a05d9e58ec7d13904f8"
 FOLDERS = "cpu threads gpu display ctrl intr io rtc string sysmem misc malloc loader dmac hle".split()
 # Counted on their own, so that the first score stays comparable.
-MORE = "utility umd power".split()
+MORE = "utility umd power modules".split()
+BESIDE = "modules font jpeg video audio".split()
 DISC = SUITE / "tests/umd/raw_access/raw_access.iso"
 EXE = next((p for p in (HERE.parent / "bpsp.exe", HERE.parent / "bpsp") if p.is_file()), None)
 
@@ -34,11 +35,22 @@ def lines(data):
     return [l.rstrip() for l in data.decode("utf-8", "replace").replace("\r", "").strip().split("\n")]
 
 
-def same(prx):
+def run(prx):
+    more = []
     # These were recorded with a disc in the drive.
-    disc = ["--disc", DISC] if "umd" in prx.parts else []
+    if "umd" in prx.parts:
+        more = ["--disc", DISC]
+    with tempfile.TemporaryDirectory() as tmp:
+        # These read the files next to them. In a copy, because what a program changes is saved.
+        if any(f in prx.parts for f in BESIDE):
+            shutil.copytree(prx.parent, tmp, dirs_exist_ok=True)
+            more = ["--root", tmp]
+        return subprocess.run([EXE, prx, "--frames", "1200", *more], capture_output=True, timeout=60)
+
+
+def same(prx):
     try:
-        r = subprocess.run([EXE, prx, "--frames", "1200", *disc], capture_output=True, timeout=60)
+        r = run(prx)
     except subprocess.TimeoutExpired:
         return False
     return lines(r.stdout) == lines(prx.with_suffix(".expected").read_bytes())
@@ -67,4 +79,5 @@ def main():
     print(f"{'together':10} {good:4} of {total}")
 
 
-main()
+if __name__ == "__main__":
+    main()
